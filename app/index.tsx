@@ -10,8 +10,8 @@ import {
   View,
 } from "react-native";
 
-const API_URL =
-  process.env.EXPO_PUBLIC_API_URL || "http://127.0.0.1:8000";
+// NEXUS AI PRODUCTION BACKEND
+const API_URL = "https://nexus-ai-api-rtqd.onrender.com";
 
 type Market = {
   market: string;
@@ -261,7 +261,7 @@ export default function HomeScreen() {
               NEXUS AI  ·  PHASE 01  ·  MARKET INTELLIGENCE
             </Text>
           </View>
-        )}
+        }
       />
     </View>
   );
