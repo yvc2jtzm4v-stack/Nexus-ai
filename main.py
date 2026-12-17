@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any
 import asyncio
+import math
+import statistics
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
@@ -10,22 +12,20 @@ from fastapi.middleware.cors import CORSMiddleware
 
 
 # =========================================================
-# NEXUS AI - CONFIGURATION
+# NEXUS AI CONFIGURATION
 # =========================================================
 
 BASE_URL = "https://api.coindcx.com"
 PUBLIC_URL = "https://public.coindcx.com"
-
 TIMEOUT = httpx.Timeout(15.0, connect=5.0)
+
+VERSION = "0.3.0"
+MARGIN_CURRENCY = "USDT"
 
 app = FastAPI(
     title="NEXUS AI API",
-    version="0.2.0",
-    description=(
-        "NEXUS AI market intelligence API. "
-        "Spot and Futures public market data only. "
-        "No live trading enabled."
-    ),
+    version=VERSION,
+    description="Spot and Futures public market data. No order execution.",
 )
 
 app.add_middleware(
@@ -41,16 +41,12 @@ app.add_middleware(
 # COMMON HELPERS
 # =========================================================
 
-async def request_json(
-    url: str,
-    params: dict | None = None,
-) -> Any:
+async def request_json(url: str, params: dict | None = None) -> Any:
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
             response = await client.get(url, params=params)
             response.raise_for_status()
             return response.json()
-
     except (httpx.HTTPError, ValueError) as exc:
         raise HTTPException(
             status_code=502,
@@ -68,13 +64,18 @@ async def get_public_json(path: str) -> Any:
 
 def to_float(value: Any, default: float = 0.0) -> float:
     try:
-        return float(value)
+        result = float(value)
+        return result if math.isfinite(result) else default
     except (TypeError, ValueError):
         return default
 
 
 def clamp(value: float, low: float, high: float) -> float:
     return max(low, min(value, high))
+
+
+def safe_div(a: float, b: float) -> float:
+    return a / b if b else 0.0
 
 
 # =========================================================
@@ -86,7 +87,7 @@ async def root():
     return {
         "service": "NEXUS AI",
         "status": "running",
-        "version": "0.2.0",
+        "version": VERSION,
         "mode": "market_data_only",
     }
 
@@ -96,28 +97,25 @@ async def health():
     return {
         "status": "ok",
         "service": "nexus-ai-api",
-        "phase": 2,
+        "version": VERSION,
     }
 
 
 # =========================================================
-# SPOT MARKET ENDPOINTS - EXISTING
+# SPOT MARKET ENDPOINTS
 # =========================================================
 
 @app.get("/api/v1/markets")
 async def markets():
-
     symbols, details = await asyncio.gather(
         get_json("/exchange/v1/markets"),
         get_json("/exchange/v1/markets_details"),
     )
 
     active = set(symbols if isinstance(symbols, list) else [])
-
     rows = []
 
     for item in details if isinstance(details, list) else []:
-
         symbol = item.get("symbol") or item.get("coindcx_name")
 
         if symbol not in active:
@@ -131,24 +129,15 @@ async def markets():
             "status": item.get("status"),
         })
 
-    return {
-        "count": len(rows),
-        "markets": rows,
-    }
+    return {"count": len(rows), "markets": rows}
 
 
 @app.get("/api/v1/ticker")
-async def ticker(
-    limit: int = Query(default=100, ge=1, le=5000)
-):
-
+async def ticker(limit: int = Query(default=100, ge=1, le=5000)):
     data = await get_json("/exchange/ticker")
 
     if not isinstance(data, list):
-        raise HTTPException(
-            status_code=502,
-            detail="Unexpected ticker response",
-        )
+        raise HTTPException(502, "Unexpected ticker response")
 
     return {
         "count": min(limit, len(data)),
@@ -157,24 +146,21 @@ async def ticker(
 
 
 @app.get("/api/v1/overview")
-async def overview(
-    limit: int = Query(default=10, ge=1, le=50)
-):
-
+async def overview(limit: int = Query(default=10, ge=1, le=50)):
     data = await get_json("/exchange/ticker")
 
     if not isinstance(data, list):
-        raise HTTPException(
-            status_code=502,
-            detail="Unexpected ticker response",
-        )
+        raise HTTPException(502, "Unexpected ticker response")
 
-    normalized = []
+    rows = []
 
     for row in data:
+        market = row.get("market")
+        if not market:
+            continue
 
-        normalized.append({
-            "market": row.get("market"),
+        rows.append({
+            "market": market,
             "last_price": to_float(row.get("last_price")),
             "change_24h": to_float(row.get("change_24_hour")),
             "volume_24h": to_float(row.get("volume")),
@@ -183,51 +169,32 @@ async def overview(
             "timestamp": row.get("timestamp"),
         })
 
-    valid = [
-        item for item in normalized
-        if item["market"]
-    ]
-
-    gainers = sorted(
-        valid,
-        key=lambda item: item["change_24h"],
-        reverse=True,
-    )[:limit]
-
-    losers = sorted(
-        valid,
-        key=lambda item: item["change_24h"],
-    )[:limit]
-
     return {
         "source": "CoinDCX public Spot ticker",
-        "market_count": len(valid),
-        "gainers": gainers,
-        "losers": losers,
+        "market_count": len(rows),
+        "gainers": sorted(
+            rows, key=lambda x: x["change_24h"], reverse=True
+        )[:limit],
+        "losers": sorted(
+            rows, key=lambda x: x["change_24h"]
+        )[:limit],
     }
 
 
 # =========================================================
-# SPOT EXPERIMENTAL SIGNALS - EXISTING
+# SPOT EXPERIMENTAL SIGNALS
 # =========================================================
 
 @app.get("/api/v1/signals")
-async def signals(
-    limit: int = Query(default=20, ge=1, le=100)
-):
-
+async def signals(limit: int = Query(default=20, ge=1, le=100)):
     data = await get_json("/exchange/ticker")
 
     if not isinstance(data, list):
-        raise HTTPException(
-            status_code=502,
-            detail="Unexpected ticker response",
-        )
+        raise HTTPException(502, "Unexpected ticker response")
 
     results = []
 
     for row in data:
-
         market = str(row.get("market") or "").upper()
 
         if not market.endswith("USDT"):
@@ -239,93 +206,64 @@ async def signals(
         high = to_float(row.get("high"))
         low = to_float(row.get("low"))
 
-        if price <= 0 or high <= low or volume <= 0:
+        if price <= 0 or volume <= 0 or high <= low:
             continue
 
-        range_position = clamp(
-            (price - low) / (high - low),
-            0,
-            1,
+        position = (price - low) / (high - low)
+
+        if position < 0 or position > 1:
+            continue
+
+        score = clamp(
+            50 + clamp(change * 2.5, -30, 30)
+            + (position - 0.5) * 20,
+            0, 100,
         )
 
-        momentum_points = clamp(change * 3, -30, 30)
-        range_points = (range_position - 0.5) * 20
-
-        score = round(
-            clamp(50 + momentum_points + range_points, 0, 100),
-            2,
+        signal = (
+            "WATCH_LONG" if score >= 70
+            else "WATCH_SHORT" if score <= 30
+            else "NEUTRAL"
         )
-
-        if score >= 70:
-            signal = "WATCH_LONG"
-        elif score <= 30:
-            signal = "WATCH_SHORT"
-        else:
-            signal = "NEUTRAL"
 
         results.append({
             "market": market,
             "price": price,
             "change_24h_percent": round(change, 4),
             "volume_24h": volume,
-            "range_position": round(range_position, 4),
-            "score": score,
+            "range_position": round(position, 4),
+            "score": round(score, 2),
             "signal": signal,
-            "reason": "24h momentum and price-range position",
         })
 
-    results.sort(
-        key=lambda item: item["score"],
-        reverse=True,
-    )
+    results.sort(key=lambda x: x["score"], reverse=True)
 
     return {
         "engine": "NEXUS AI Spot Signal Engine",
-        "version": "0.2.0",
+        "version": VERSION,
         "mode": "analysis_only",
         "market_count_scanned": len(results),
-
         "watch_long": [
-            item for item in results
-            if item["signal"] == "WATCH_LONG"
+            x for x in results if x["signal"] == "WATCH_LONG"
         ][:limit],
-
-        "watch_short": sorted(
-            [
-                item for item in results
-                if item["signal"] == "WATCH_SHORT"
-            ],
-            key=lambda item: item["score"],
-        )[:limit],
-
+        "watch_short": [
+            x for x in results if x["signal"] == "WATCH_SHORT"
+        ][:limit],
         "neutral_count": sum(
-            1 for item in results
-            if item["signal"] == "NEUTRAL"
+            x["signal"] == "NEUTRAL" for x in results
         ),
-
         "notice": "Experimental indicators only. No orders are placed.",
     }
 
 
 # =========================================================
-# FUTURES - ACTIVE INSTRUMENTS
+# FUTURES ACTIVE INSTRUMENTS - USDT ONLY
 # =========================================================
 
-async def get_active_futures(
-    margin_currency: str = "USDT",
-) -> list:
-
-    if margin_currency not in ("USDT", "INR"):
-        raise HTTPException(
-            status_code=400,
-            detail="Margin currency must be USDT or INR",
-        )
-
+async def get_active_futures() -> list:
     data = await request_json(
         f"{BASE_URL}/exchange/v1/derivatives/futures/data/active_instruments",
-        params={
-            "margin_currency_short_name[]": margin_currency,
-        },
+        params={"margin_currency_short_name[]": MARGIN_CURRENCY},
     )
 
     if not isinstance(data, list):
@@ -338,18 +276,12 @@ async def get_active_futures(
 
 
 @app.get("/api/v1/futures/instruments")
-async def futures_instruments(
-    margin_currency: str = Query(
-        default="USDT",
-        pattern="^(USDT|INR)$",
-    )
-):
-
-    instruments = await get_active_futures(margin_currency)
+async def futures_instruments():
+    instruments = await get_active_futures()
 
     return {
         "source": "CoinDCX public Futures API",
-        "margin_currency": margin_currency,
+        "margin_currency": MARGIN_CURRENCY,
         "count": len(instruments),
         "instruments": instruments,
         "mode": "market_data_only",
@@ -358,64 +290,43 @@ async def futures_instruments(
 
 
 # =========================================================
-# FUTURES - LIVE MARKET OVERVIEW
+# FUTURES MARKET DATA
 # =========================================================
 
-async def get_futures_market_data(
-    margin_currency: str = "USDT",
-) -> dict:
-
+async def get_futures_market_data() -> dict:
     instruments, snapshot = await asyncio.gather(
-        get_active_futures(margin_currency),
+        get_active_futures(),
         get_public_json(
             "/market_data/v3/current_prices/futures/rt"
         ),
     )
 
     if not isinstance(snapshot, dict):
-        raise HTTPException(
-            status_code=502,
-            detail="Unexpected Futures price response",
-        )
+        raise HTTPException(502, "Unexpected Futures price response")
 
     prices = snapshot.get("prices") or {}
 
     if not isinstance(prices, dict):
-        raise HTTPException(
-            status_code=502,
-            detail="Invalid Futures prices data",
-        )
+        raise HTTPException(502, "Invalid Futures prices data")
 
     rows = []
 
     for pair in instruments:
-
         item = prices.get(pair)
 
         if not isinstance(item, dict):
             continue
 
-        last_price = to_float(item.get("ls"))
-        mark_price = to_float(item.get("mp"))
-        change = to_float(item.get("pc"))
-        volume = to_float(item.get("v"))
-        high = to_float(item.get("h"))
-        low = to_float(item.get("l"))
-        funding_rate = to_float(item.get("fr"))
-
-        if last_price <= 0:
-            continue
-
         rows.append({
             "pair": pair,
             "market": item.get("mkt") or pair,
-            "last_price": last_price,
-            "mark_price": mark_price,
-            "change_24h_percent": change,
-            "volume_24h": volume,
-            "high_24h": high,
-            "low_24h": low,
-            "funding_rate": funding_rate,
+            "last_price": to_float(item.get("ls")),
+            "mark_price": to_float(item.get("mp")),
+            "change_24h_percent": to_float(item.get("pc")),
+            "volume_24h": to_float(item.get("v")),
+            "high_24h": to_float(item.get("h")),
+            "low_24h": to_float(item.get("l")),
+            "funding_rate": to_float(item.get("fr")),
         })
 
     return {
@@ -423,30 +334,25 @@ async def get_futures_market_data(
         "markets": rows,
         "active_count": len(instruments),
         "priced_count": len(rows),
-        "margin_currency": margin_currency,
+        "margin_currency": MARGIN_CURRENCY,
     }
 
 
 @app.get("/api/v1/futures/overview")
 async def futures_overview(
     limit: int = Query(default=20, ge=1, le=500),
-    margin_currency: str = Query(
-        default="USDT",
-        pattern="^(USDT|INR)$",
-    ),
 ):
-
-    data = await get_futures_market_data(margin_currency)
+    data = await get_futures_market_data()
 
     rows = sorted(
         data["markets"],
-        key=lambda item: item["volume_24h"],
+        key=lambda x: x["volume_24h"],
         reverse=True,
     )
 
     return {
         "source": "CoinDCX public Futures market data",
-        "margin_currency": margin_currency,
+        "margin_currency": MARGIN_CURRENCY,
         "active_instruments": data["active_count"],
         "priced_instruments": data["priced_count"],
         "markets": rows[:limit],
@@ -456,122 +362,204 @@ async def futures_overview(
 
 
 # =========================================================
-# FUTURES - EXPERIMENTAL SIGNAL ENGINE
+# FUTURES SIGNAL ENGINE V0.3
 # =========================================================
+
+def analyse_futures_row(row: dict, median_volume: float) -> dict:
+    price = row["last_price"]
+    mark = row["mark_price"]
+    change = row["change_24h_percent"]
+    volume = row["volume_24h"]
+    high = row["high_24h"]
+    low = row["low_24h"]
+    funding = row["funding_rate"]
+
+    warnings = []
+
+    if price <= 0:
+        warnings.append("INVALID_LAST_PRICE")
+
+    if volume <= 0:
+        warnings.append("INVALID_VOLUME")
+
+    if high <= 0 or low <= 0 or high <= low:
+        warnings.append("INVALID_HIGH_LOW")
+
+    if warnings:
+        return {
+            **row,
+            "signal": "DATA_INVALID",
+            "data_quality": "INVALID",
+            "warnings": warnings,
+        }
+
+    raw_position = (price - low) / (high - low)
+
+    # Do not silently clamp an out-of-range price.
+    if raw_position < 0 or raw_position > 1:
+        warnings.append("PRICE_OUTSIDE_24H_RANGE")
+
+    # Small tolerance for exchange data rounding.
+    tolerance = 0.005
+
+    if raw_position < -tolerance or raw_position > 1 + tolerance:
+        return {
+            **row,
+            "range_position_raw": round(raw_position, 5),
+            "signal": "DATA_INVALID",
+            "data_quality": "INVALID",
+            "warnings": warnings,
+        }
+
+    position = clamp(raw_position, 0, 1)
+
+    # Momentum contribution: bounded to +/-25.
+    momentum_component = math.tanh(change / 5.0) * 25
+
+    # Position contribution: bounded to +/-10.
+    range_component = (position - 0.5) * 20
+
+    # Funding contribution: extreme positive funding
+    # slightly penalizes longs; negative funding penalizes shorts.
+    funding_component = clamp(-funding * 50000, -5, 5)
+
+    raw_score = (
+        50
+        + momentum_component
+        + range_component
+        + funding_component
+    )
+
+    score = round(clamp(raw_score, 0, 100), 2)
+
+    # Relative volume is context, not proof of direction.
+    volume_ratio = (
+        round(safe_div(volume, median_volume), 3)
+        if median_volume > 0 else None
+    )
+
+    if volume_ratio is not None and volume_ratio < 0.25:
+        warnings.append("LOW_RELATIVE_VOLUME")
+
+    if mark > 0:
+        mark_deviation_percent = (
+            abs(mark - price) / price
+        ) * 100
+    else:
+        mark_deviation_percent = None
+        warnings.append("MISSING_MARK_PRICE")
+
+    if (
+        mark_deviation_percent is not None
+        and mark_deviation_percent > 2
+    ):
+        warnings.append("MARK_LAST_PRICE_DIVERGENCE")
+
+    if score >= 70:
+        signal = "WATCH_LONG"
+    elif score <= 30:
+        signal = "WATCH_SHORT"
+    else:
+        signal = "NEUTRAL"
+
+    # Do not promote weak-quality data to a directional signal.
+    if warnings:
+        signal = "REVIEW"
+
+    return {
+        **row,
+        "range_position": round(position, 5),
+        "range_position_raw": round(raw_position, 5),
+        "momentum_component": round(momentum_component, 3),
+        "range_component": round(range_component, 3),
+        "funding_component": round(funding_component, 3),
+        "score": score,
+        "volume_ratio_vs_median": volume_ratio,
+        "mark_deviation_percent": (
+            round(mark_deviation_percent, 4)
+            if mark_deviation_percent is not None else None
+        ),
+        "signal": signal,
+        "data_quality": "REVIEW" if warnings else "OK",
+        "warnings": warnings,
+        "reason": (
+            "Experimental momentum, range position, "
+            "funding and relative volume analysis"
+        ),
+    }
+
 
 @app.get("/api/v1/futures/signals")
 async def futures_signals(
     limit: int = Query(default=20, ge=1, le=100),
-    margin_currency: str = Query(
-        default="USDT",
-        pattern="^(USDT|INR)$",
-    ),
 ):
+    data = await get_futures_market_data()
 
-    data = await get_futures_market_data(margin_currency)
+    valid_volumes = [
+        row["volume_24h"]
+        for row in data["markets"]
+        if row["volume_24h"] > 0
+    ]
 
-    results = []
-
-    for row in data["markets"]:
-
-        price = row["last_price"]
-        change = row["change_24h_percent"]
-        volume = row["volume_24h"]
-        high = row["high_24h"]
-        low = row["low_24h"]
-        funding = row["funding_rate"]
-
-        if price <= 0 or volume <= 0:
-            continue
-
-        if high <= low:
-            continue
-
-        range_position = clamp(
-            (price - low) / (high - low),
-            0,
-            1,
-        )
-
-        momentum_points = clamp(change * 3, -30, 30)
-
-        range_points = (
-            range_position - 0.5
-        ) * 20
-
-        score = round(
-            clamp(
-                50 + momentum_points + range_points,
-                0,
-                100,
-            ),
-            2,
-        )
-
-        if score >= 70:
-            signal = "WATCH_LONG"
-
-        elif score <= 30:
-            signal = "WATCH_SHORT"
-
-        else:
-            signal = "NEUTRAL"
-
-        results.append({
-            "pair": row["pair"],
-            "market": row["market"],
-            "last_price": price,
-            "mark_price": row["mark_price"],
-            "change_24h_percent": round(change, 4),
-            "volume_24h": volume,
-            "funding_rate": funding,
-            "range_position": round(range_position, 4),
-            "score": score,
-            "signal": signal,
-            "reason": (
-                "Experimental 24h momentum and "
-                "price-range position"
-            ),
-        })
-
-    results.sort(
-        key=lambda item: item["score"],
-        reverse=True,
+    median_volume = (
+        statistics.median(valid_volumes)
+        if valid_volumes else 0
     )
 
-    watch_long = [
-        item for item in results
-        if item["signal"] == "WATCH_LONG"
-    ][:limit]
+    analysed = [
+        analyse_futures_row(row, median_volume)
+        for row in data["markets"]
+    ]
 
-    watch_short = sorted(
-        [
-            item for item in results
-            if item["signal"] == "WATCH_SHORT"
-        ],
-        key=lambda item: item["score"],
+    valid = [
+        row for row in analysed
+        if row.get("data_quality") == "OK"
+    ]
+
+    review = [
+        row for row in analysed
+        if row.get("data_quality") == "REVIEW"
+    ]
+
+    invalid = [
+        row for row in analysed
+        if row.get("data_quality") == "INVALID"
+    ]
+
+    watch_long = sorted(
+        [x for x in valid if x["signal"] == "WATCH_LONG"],
+        key=lambda x: x["score"],
+        reverse=True,
     )[:limit]
 
-    neutral_count = sum(
-        1 for item in results
-        if item["signal"] == "NEUTRAL"
-    )
+    watch_short = sorted(
+        [x for x in valid if x["signal"] == "WATCH_SHORT"],
+        key=lambda x: x["score"],
+    )[:limit]
+
+    neutral = [
+        x for x in valid if x["signal"] == "NEUTRAL"
+    ]
 
     return {
         "engine": "NEXUS AI Futures Signal Engine",
-        "version": "0.2.0",
+        "version": VERSION,
         "mode": "analysis_only",
-        "margin_currency": margin_currency,
+        "margin_currency": MARGIN_CURRENCY,
         "active_instruments": data["active_count"],
-        "market_count_scanned": len(results),
-
+        "priced_instruments": data["priced_count"],
+        "market_count_scanned": len(analysed),
+        "valid_count": len(valid),
+        "review_count": len(review),
+        "invalid_count": len(invalid),
         "watch_long": watch_long,
         "watch_short": watch_short,
-        "neutral_count": neutral_count,
-
+        "neutral_count": len(neutral),
+        "review_samples": review[:limit],
+        "invalid_samples": invalid[:limit],
         "notice": (
             "Experimental indicators only. "
-            "Not financial advice. "
+            "Scores are not win probabilities. "
             "No orders are placed."
         ),
     }
@@ -583,14 +571,14 @@ async def futures_signals(
 
 @app.get("/api/v1/system/status")
 async def system_status():
-
     return {
         "project": "NEXUS AI",
-        "api_version": "0.2.0",
+        "api_version": VERSION,
         "backend": "online",
         "spot_market_data": True,
         "futures_market_data": True,
         "futures_signals": True,
+        "margin_currency": MARGIN_CURRENCY,
         "paper_trading": False,
         "live_trading": False,
         "autopilot": False,
