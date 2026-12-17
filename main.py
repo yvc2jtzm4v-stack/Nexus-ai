@@ -5,6 +5,7 @@ from typing import Any
 import asyncio
 import math
 import statistics
+import time
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
@@ -17,15 +18,24 @@ from fastapi.middleware.cors import CORSMiddleware
 
 BASE_URL = "https://api.coindcx.com"
 PUBLIC_URL = "https://public.coindcx.com"
-TIMEOUT = httpx.Timeout(15.0, connect=5.0)
+TIMEOUT = httpx.Timeout(20.0, connect=5.0)
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 MARGIN_CURRENCY = "USDT"
+
+TEST_PAIRS = {
+    "BTC": "B-BTC_USDT",
+    "ETH": "B-ETH_USDT",
+}
 
 app = FastAPI(
     title="NEXUS AI API",
     version=VERSION,
-    description="Spot and Futures public market data. No order execution.",
+    description=(
+        "NEXUS AI market intelligence and experimental "
+        "multi-timeframe Futures strategy. "
+        "No order execution."
+    ),
 )
 
 app.add_middleware(
@@ -41,12 +51,16 @@ app.add_middleware(
 # COMMON HELPERS
 # =========================================================
 
-async def request_json(url: str, params: dict | None = None) -> Any:
+async def request_json(
+    url: str,
+    params: dict | None = None,
+) -> Any:
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
             response = await client.get(url, params=params)
             response.raise_for_status()
             return response.json()
+
     except (httpx.HTTPError, ValueError) as exc:
         raise HTTPException(
             status_code=502,
@@ -129,15 +143,23 @@ async def markets():
             "status": item.get("status"),
         })
 
-    return {"count": len(rows), "markets": rows}
+    return {
+        "count": len(rows),
+        "markets": rows,
+    }
 
 
 @app.get("/api/v1/ticker")
-async def ticker(limit: int = Query(default=100, ge=1, le=5000)):
+async def ticker(
+    limit: int = Query(default=100, ge=1, le=5000),
+):
     data = await get_json("/exchange/ticker")
 
     if not isinstance(data, list):
-        raise HTTPException(502, "Unexpected ticker response")
+        raise HTTPException(
+            status_code=502,
+            detail="Unexpected ticker response",
+        )
 
     return {
         "count": min(limit, len(data)),
@@ -146,16 +168,22 @@ async def ticker(limit: int = Query(default=100, ge=1, le=5000)):
 
 
 @app.get("/api/v1/overview")
-async def overview(limit: int = Query(default=10, ge=1, le=50)):
+async def overview(
+    limit: int = Query(default=10, ge=1, le=50),
+):
     data = await get_json("/exchange/ticker")
 
     if not isinstance(data, list):
-        raise HTTPException(502, "Unexpected ticker response")
+        raise HTTPException(
+            status_code=502,
+            detail="Unexpected ticker response",
+        )
 
     rows = []
 
     for row in data:
         market = row.get("market")
+
         if not market:
             continue
 
@@ -173,10 +201,13 @@ async def overview(limit: int = Query(default=10, ge=1, le=50)):
         "source": "CoinDCX public Spot ticker",
         "market_count": len(rows),
         "gainers": sorted(
-            rows, key=lambda x: x["change_24h"], reverse=True
+            rows,
+            key=lambda x: x["change_24h"],
+            reverse=True,
         )[:limit],
         "losers": sorted(
-            rows, key=lambda x: x["change_24h"]
+            rows,
+            key=lambda x: x["change_24h"],
         )[:limit],
     }
 
@@ -186,11 +217,16 @@ async def overview(limit: int = Query(default=10, ge=1, le=50)):
 # =========================================================
 
 @app.get("/api/v1/signals")
-async def signals(limit: int = Query(default=20, ge=1, le=100)):
+async def signals(
+    limit: int = Query(default=20, ge=1, le=100),
+):
     data = await get_json("/exchange/ticker")
 
     if not isinstance(data, list):
-        raise HTTPException(502, "Unexpected ticker response")
+        raise HTTPException(
+            status_code=502,
+            detail="Unexpected ticker response",
+        )
 
     results = []
 
@@ -215,9 +251,11 @@ async def signals(limit: int = Query(default=20, ge=1, le=100)):
             continue
 
         score = clamp(
-            50 + clamp(change * 2.5, -30, 30)
+            50
+            + clamp(change * 2.5, -30, 30)
             + (position - 0.5) * 20,
-            0, 100,
+            0,
+            100,
         )
 
         signal = (
@@ -236,7 +274,10 @@ async def signals(limit: int = Query(default=20, ge=1, le=100)):
             "signal": signal,
         })
 
-    results.sort(key=lambda x: x["score"], reverse=True)
+    results.sort(
+        key=lambda x: x["score"],
+        reverse=True,
+    )
 
     return {
         "engine": "NEXUS AI Spot Signal Engine",
@@ -244,26 +285,31 @@ async def signals(limit: int = Query(default=20, ge=1, le=100)):
         "mode": "analysis_only",
         "market_count_scanned": len(results),
         "watch_long": [
-            x for x in results if x["signal"] == "WATCH_LONG"
+            x for x in results
+            if x["signal"] == "WATCH_LONG"
         ][:limit],
         "watch_short": [
-            x for x in results if x["signal"] == "WATCH_SHORT"
+            x for x in results
+            if x["signal"] == "WATCH_SHORT"
         ][:limit],
         "neutral_count": sum(
-            x["signal"] == "NEUTRAL" for x in results
+            x["signal"] == "NEUTRAL"
+            for x in results
         ),
         "notice": "Experimental indicators only. No orders are placed.",
     }
 
 
 # =========================================================
-# FUTURES ACTIVE INSTRUMENTS - USDT ONLY
+# FUTURES ACTIVE INSTRUMENTS - USDT
 # =========================================================
 
 async def get_active_futures() -> list:
     data = await request_json(
         f"{BASE_URL}/exchange/v1/derivatives/futures/data/active_instruments",
-        params={"margin_currency_short_name[]": MARGIN_CURRENCY},
+        params={
+            "margin_currency_short_name[]": MARGIN_CURRENCY,
+        },
     )
 
     if not isinstance(data, list):
@@ -290,7 +336,7 @@ async def futures_instruments():
 
 
 # =========================================================
-# FUTURES MARKET DATA
+# FUTURES LIVE MARKET DATA
 # =========================================================
 
 async def get_futures_market_data() -> dict:
@@ -302,12 +348,18 @@ async def get_futures_market_data() -> dict:
     )
 
     if not isinstance(snapshot, dict):
-        raise HTTPException(502, "Unexpected Futures price response")
+        raise HTTPException(
+            status_code=502,
+            detail="Unexpected Futures price response",
+        )
 
     prices = snapshot.get("prices") or {}
 
     if not isinstance(prices, dict):
-        raise HTTPException(502, "Invalid Futures prices data")
+        raise HTTPException(
+            status_code=502,
+            detail="Invalid Futures prices data",
+        )
 
     rows = []
 
@@ -365,7 +417,10 @@ async def futures_overview(
 # FUTURES SIGNAL ENGINE V0.3
 # =========================================================
 
-def analyse_futures_row(row: dict, median_volume: float) -> dict:
+def analyse_futures_row(
+    row: dict,
+    median_volume: float,
+) -> dict:
     price = row["last_price"]
     mark = row["mark_price"]
     change = row["change_24h_percent"]
@@ -395,14 +450,15 @@ def analyse_futures_row(row: dict, median_volume: float) -> dict:
 
     raw_position = (price - low) / (high - low)
 
-    # Do not silently clamp an out-of-range price.
     if raw_position < 0 or raw_position > 1:
         warnings.append("PRICE_OUTSIDE_24H_RANGE")
 
-    # Small tolerance for exchange data rounding.
     tolerance = 0.005
 
-    if raw_position < -tolerance or raw_position > 1 + tolerance:
+    if (
+        raw_position < -tolerance
+        or raw_position > 1 + tolerance
+    ):
         return {
             **row,
             "range_position_raw": round(raw_position, 5),
@@ -413,14 +469,8 @@ def analyse_futures_row(row: dict, median_volume: float) -> dict:
 
     position = clamp(raw_position, 0, 1)
 
-    # Momentum contribution: bounded to +/-25.
     momentum_component = math.tanh(change / 5.0) * 25
-
-    # Position contribution: bounded to +/-10.
     range_component = (position - 0.5) * 20
-
-    # Funding contribution: extreme positive funding
-    # slightly penalizes longs; negative funding penalizes shorts.
     funding_component = clamp(-funding * 50000, -5, 5)
 
     raw_score = (
@@ -432,7 +482,6 @@ def analyse_futures_row(row: dict, median_volume: float) -> dict:
 
     score = round(clamp(raw_score, 0, 100), 2)
 
-    # Relative volume is context, not proof of direction.
     volume_ratio = (
         round(safe_div(volume, median_volume), 3)
         if median_volume > 0 else None
@@ -442,17 +491,12 @@ def analyse_futures_row(row: dict, median_volume: float) -> dict:
         warnings.append("LOW_RELATIVE_VOLUME")
 
     if mark > 0:
-        mark_deviation_percent = (
-            abs(mark - price) / price
-        ) * 100
+        mark_deviation = abs(mark - price) / price * 100
     else:
-        mark_deviation_percent = None
+        mark_deviation = None
         warnings.append("MISSING_MARK_PRICE")
 
-    if (
-        mark_deviation_percent is not None
-        and mark_deviation_percent > 2
-    ):
+    if mark_deviation is not None and mark_deviation > 2:
         warnings.append("MARK_LAST_PRICE_DIVERGENCE")
 
     if score >= 70:
@@ -462,7 +506,6 @@ def analyse_futures_row(row: dict, median_volume: float) -> dict:
     else:
         signal = "NEUTRAL"
 
-    # Do not promote weak-quality data to a directional signal.
     if warnings:
         signal = "REVIEW"
 
@@ -476,8 +519,8 @@ def analyse_futures_row(row: dict, median_volume: float) -> dict:
         "score": score,
         "volume_ratio_vs_median": volume_ratio,
         "mark_deviation_percent": (
-            round(mark_deviation_percent, 4)
-            if mark_deviation_percent is not None else None
+            round(mark_deviation, 4)
+            if mark_deviation is not None else None
         ),
         "signal": signal,
         "data_quality": "REVIEW" if warnings else "OK",
@@ -527,18 +570,25 @@ async def futures_signals(
     ]
 
     watch_long = sorted(
-        [x for x in valid if x["signal"] == "WATCH_LONG"],
+        [
+            x for x in valid
+            if x["signal"] == "WATCH_LONG"
+        ],
         key=lambda x: x["score"],
         reverse=True,
     )[:limit]
 
     watch_short = sorted(
-        [x for x in valid if x["signal"] == "WATCH_SHORT"],
+        [
+            x for x in valid
+            if x["signal"] == "WATCH_SHORT"
+        ],
         key=lambda x: x["score"],
     )[:limit]
 
     neutral = [
-        x for x in valid if x["signal"] == "NEUTRAL"
+        x for x in valid
+        if x["signal"] == "NEUTRAL"
     ]
 
     return {
@@ -566,6 +616,439 @@ async def futures_signals(
 
 
 # =========================================================
+# MULTI-TIMEFRAME CANDLE DATA
+# =========================================================
+
+async def get_futures_candles(
+    pair: str,
+    candle_count: int = 250,
+) -> list[dict]:
+    if pair not in TEST_PAIRS.values():
+        raise HTTPException(
+            status_code=400,
+            detail="Only BTC and ETH test pairs are enabled.",
+        )
+
+    now_seconds = int(time.time())
+
+    # CoinDCX Futures candle API uses seconds for from/to.
+    end_time = now_seconds
+    start_time = end_time - (candle_count * 300)
+
+    data = await request_json(
+        f"{PUBLIC_URL}/market_data/candlesticks",
+        params={
+            "pair": pair,
+            "from": start_time,
+            "to": end_time,
+            "resolution": "5",
+            "pcode": "f",
+        },
+    )
+
+    if not isinstance(data, dict) or data.get("s") != "ok":
+        raise HTTPException(
+            status_code=502,
+            detail="Unexpected Futures candlestick response",
+        )
+
+    raw = data.get("data", [])
+
+    if not isinstance(raw, list):
+        raise HTTPException(
+            status_code=502,
+            detail="Invalid Futures candle data",
+        )
+
+    candles = []
+
+    for item in raw:
+        candle = {
+            "time": int(to_float(item.get("time"))),
+            "open": to_float(item.get("open")),
+            "high": to_float(item.get("high")),
+            "low": to_float(item.get("low")),
+            "close": to_float(item.get("close")),
+            "volume": to_float(item.get("volume")),
+        }
+
+        if (
+            candle["time"] > 0
+            and candle["open"] > 0
+            and candle["low"] > 0
+            and candle["high"] >= candle["low"]
+            and candle["close"] > 0
+        ):
+            candles.append(candle)
+
+    # CoinDCX candle timestamps are milliseconds.
+    candles.sort(key=lambda x: x["time"])
+
+    # Exclude the currently forming 5-minute candle.
+    current_bucket_ms = (
+        int(time.time() // 300) * 300000
+    )
+
+    candles = [
+        c for c in candles
+        if c["time"] < current_bucket_ms
+    ]
+
+    # Remove duplicate candle timestamps.
+    unique = {}
+
+    for candle in candles:
+        unique[candle["time"]] = candle
+
+    candles = sorted(
+        unique.values(),
+        key=lambda x: x["time"],
+    )
+
+    return candles[-candle_count:]
+
+
+# =========================================================
+# AGGREGATE 3 CLOSED 5M CANDLES INTO 15M
+# =========================================================
+
+def aggregate_15m(
+    candles: list[dict],
+) -> list[dict]:
+    groups = {}
+
+    for candle in candles:
+        bucket = (
+            candle["time"] // 900000
+        ) * 900000
+
+        groups.setdefault(bucket, []).append(candle)
+
+    result = []
+
+    for bucket, group in sorted(groups.items()):
+        group.sort(key=lambda x: x["time"])
+
+        expected = [
+            bucket,
+            bucket + 300000,
+            bucket + 600000,
+        ]
+
+        actual = [
+            x["time"] for x in group
+        ]
+
+        # Require all three consecutive 5m candles.
+        if actual != expected:
+            continue
+
+        result.append({
+            "time": bucket,
+            "open": group[0]["open"],
+            "high": max(x["high"] for x in group),
+            "low": min(x["low"] for x in group),
+            "close": group[-1]["close"],
+            "volume": sum(x["volume"] for x in group),
+        })
+
+    # Exclude a potentially incomplete 15m bucket.
+    current_bucket_ms = (
+        int(time.time() // 900) * 900000
+    )
+
+    return [
+        c for c in result
+        if c["time"] < current_bucket_ms
+    ]
+
+
+# =========================================================
+# TECHNICAL INDICATORS
+# =========================================================
+
+def calculate_ema(
+    values: list[float],
+    period: int,
+) -> float | None:
+    if len(values) < period:
+        return None
+
+    multiplier = 2 / (period + 1)
+
+    result = sum(values[:period]) / period
+
+    for value in values[period:]:
+        result = (
+            value * multiplier
+            + result * (1 - multiplier)
+        )
+
+    return result
+
+
+def calculate_rsi(
+    values: list[float],
+    period: int = 14,
+) -> float | None:
+    if len(values) <= period:
+        return None
+
+    gains = []
+    losses = []
+
+    for i in range(1, len(values)):
+        difference = values[i] - values[i - 1]
+
+        gains.append(max(difference, 0))
+        losses.append(max(-difference, 0))
+
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+
+    for i in range(period, len(gains)):
+        avg_gain = (
+            avg_gain * (period - 1) + gains[i]
+        ) / period
+
+        avg_loss = (
+            avg_loss * (period - 1) + losses[i]
+        ) / period
+
+    if avg_loss == 0:
+        return 100.0
+
+    rs = avg_gain / avg_loss
+
+    return 100 - (100 / (1 + rs))
+
+
+def calculate_atr(
+    candles: list[dict],
+    period: int = 14,
+) -> float | None:
+    if len(candles) <= period:
+        return None
+
+    ranges = []
+
+    for i in range(1, len(candles)):
+        current = candles[i]
+        previous = candles[i - 1]
+
+        true_range = max(
+            current["high"] - current["low"],
+            abs(current["high"] - previous["close"]),
+            abs(current["low"] - previous["close"]),
+        )
+
+        ranges.append(true_range)
+
+    atr = sum(ranges[:period]) / period
+
+    for value in ranges[period:]:
+        atr = (
+            atr * (period - 1) + value
+        ) / period
+
+    return atr
+
+
+def analyse_timeframe(
+    candles: list[dict],
+) -> dict:
+    closes = [
+        candle["close"]
+        for candle in candles
+    ]
+
+    fast = calculate_ema(closes, 9)
+    slow = calculate_ema(closes, 21)
+    rsi = calculate_rsi(closes, 14)
+    atr = calculate_atr(candles, 14)
+
+    if any(
+        value is None
+        for value in (fast, slow, rsi, atr)
+    ):
+        return {
+            "ready": False,
+            "reason": "Insufficient candle history",
+            "candle_count": len(candles),
+        }
+
+    if fast > slow:
+        trend = "BULLISH"
+    elif fast < slow:
+        trend = "BEARISH"
+    else:
+        trend = "SIDEWAYS"
+
+    return {
+        "ready": True,
+        "candle_count": len(candles),
+        "close": closes[-1],
+        "ema_9": round(fast, 8),
+        "ema_21": round(slow, 8),
+        "rsi_14": round(rsi, 2),
+        "atr_14": round(atr, 8),
+        "trend": trend,
+    }
+
+
+# =========================================================
+# MULTI-TIMEFRAME STRATEGY ENGINE V0.4
+# =========================================================
+
+def build_strategy_signal(
+    analysis_5m: dict,
+    analysis_15m: dict,
+) -> dict:
+    signal = "NO_TRADE"
+    reason = "Waiting for valid timeframe confirmation."
+
+    entry = None
+    stop_loss = None
+    take_profit = None
+    risk_reward = None
+
+    if not analysis_5m.get("ready"):
+        return {
+            "signal": signal,
+            "reason": "5m candle history is insufficient.",
+            "entry_reference": None,
+            "stop_loss_reference": None,
+            "take_profit_reference": None,
+            "planned_risk_reward": None,
+        }
+
+    if not analysis_15m.get("ready"):
+        return {
+            "signal": signal,
+            "reason": "15m candle history is insufficient.",
+            "entry_reference": None,
+            "stop_loss_reference": None,
+            "take_profit_reference": None,
+            "planned_risk_reward": None,
+        }
+
+    trend_5m = analysis_5m["trend"]
+    trend_15m = analysis_15m["trend"]
+    rsi = analysis_5m["rsi_14"]
+
+    # 15m trend + 5m confirmation.
+    if (
+        trend_15m == "BULLISH"
+        and trend_5m == "BULLISH"
+        and 50 <= rsi <= 70
+    ):
+        signal = "WATCH_LONG"
+        reason = (
+            "15m bullish trend and 5m EMA/RSI "
+            "confirmation."
+        )
+
+    elif (
+        trend_15m == "BEARISH"
+        and trend_5m == "BEARISH"
+        and 30 <= rsi <= 50
+    ):
+        signal = "WATCH_SHORT"
+        reason = (
+            "15m bearish trend and 5m EMA/RSI "
+            "confirmation."
+        )
+
+    else:
+        reason = (
+            "Timeframes or RSI do not confirm "
+            "the setup."
+        )
+
+    if signal in ("WATCH_LONG", "WATCH_SHORT"):
+        entry = analysis_5m["close"]
+        atr = analysis_5m["atr_14"]
+
+        if atr <= 0:
+            signal = "NO_TRADE"
+            reason = "Invalid ATR. Setup rejected."
+
+        else:
+            risk_distance = atr * 1.5
+
+            if signal == "WATCH_LONG":
+                stop_loss = entry - risk_distance
+                take_profit = entry + (risk_distance * 2)
+
+            else:
+                stop_loss = entry + risk_distance
+                take_profit = entry - (risk_distance * 2)
+
+            risk_reward = 2.0
+
+    return {
+        "signal": signal,
+        "reason": reason,
+        "entry_reference": entry,
+        "stop_loss_reference": stop_loss,
+        "take_profit_reference": take_profit,
+        "planned_risk_reward": risk_reward,
+    }
+
+
+# =========================================================
+# STRATEGY TEST ENDPOINT - BTC / ETH ONLY
+# =========================================================
+
+@app.get("/api/v1/futures/strategy/test")
+async def futures_strategy_test(
+    asset: str = Query(
+        default="BTC",
+        pattern="^(BTC|ETH)$",
+    ),
+):
+    pair = TEST_PAIRS[asset]
+
+    candles_5m = await get_futures_candles(
+        pair=pair,
+        candle_count=250,
+    )
+
+    candles_15m = aggregate_15m(candles_5m)
+
+    analysis_5m = analyse_timeframe(candles_5m)
+    analysis_15m = analyse_timeframe(candles_15m)
+
+    strategy = build_strategy_signal(
+        analysis_5m,
+        analysis_15m,
+    )
+
+    return {
+        "engine": "NEXUS AI Multi-Timeframe Strategy",
+        "version": VERSION,
+        "pair": pair,
+        "mode": "analysis_only",
+        "source_timeframe": "5m",
+        "trend_timeframe": "15m_aggregated",
+        "entry_timeframe": "5m",
+        "candles_5m": len(candles_5m),
+        "candles_15m": len(candles_15m),
+        "timeframe_15m": analysis_15m,
+        "timeframe_5m": analysis_5m,
+        **strategy,
+        "execution_enabled": False,
+        "paper_trading": False,
+        "live_trading": False,
+        "notice": (
+            "Experimental strategy only. "
+            "Reference levels are not exchange orders. "
+            "No orders are placed."
+        ),
+    }
+
+
+# =========================================================
 # SYSTEM STATUS
 # =========================================================
 
@@ -578,6 +1061,8 @@ async def system_status():
         "spot_market_data": True,
         "futures_market_data": True,
         "futures_signals": True,
+        "multi_timeframe_strategy": True,
+        "strategy_test_pairs": ["BTC", "ETH"],
         "margin_currency": MARGIN_CURRENCY,
         "paper_trading": False,
         "live_trading": False,
