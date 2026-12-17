@@ -101,3 +101,78 @@ async def overview(limit: int = Query(default=10, ge=1, le=50)):
         "gainers": gainers,
         "losers": losers,
     }
+    
+def clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(value, high))
+
+
+@app.get("/api/v1/signals")
+async def signals(limit: int = Query(default=20, ge=1, le=100)):
+    data = await get_json("/exchange/ticker")
+
+    if not isinstance(data, list):
+        raise HTTPException(status_code=502, detail="Unexpected ticker response")
+
+    results = []
+
+    for row in data:
+        market = str(row.get("market") or "").upper()
+
+        if not market.endswith("USDT"):
+            continue
+
+        try:
+            price = float(row.get("last_price") or 0)
+            change = float(row.get("change_24_hour") or 0)
+            volume = float(row.get("volume") or 0)
+            high = float(row.get("high") or 0)
+            low = float(row.get("low") or 0)
+        except (TypeError, ValueError):
+            continue
+
+        if price <= 0 or high <= low or volume <= 0:
+            continue
+
+        range_position = clamp((price - low) / (high - low), 0, 1)
+        momentum_points = clamp(change * 3, -30, 30)
+        range_points = (range_position - 0.5) * 20
+        score = round(clamp(50 + momentum_points + range_points, 0, 100), 2)
+
+        if score >= 70:
+            signal = "WATCH_LONG"
+        elif score <= 30:
+            signal = "WATCH_SHORT"
+        else:
+            signal = "NEUTRAL"
+
+        results.append({
+            "market": market,
+            "price": price,
+            "change_24h_percent": round(change, 4),
+            "volume_24h": volume,
+            "range_position": round(range_position, 4),
+            "score": score,
+            "signal": signal,
+            "reason": "24h momentum and 24h price-range position",
+        })
+
+    results.sort(key=lambda item: item["score"], reverse=True)
+
+    return {
+        "engine": "NEXUS AI Signal Engine",
+        "version": "0.1.0",
+        "mode": "analysis_only",
+        "market_count_scanned": len(results),
+        "watch_long": [
+            item for item in results if item["signal"] == "WATCH_LONG"
+        ][:limit],
+        "watch_short": sorted(
+            [item for item in results if item["signal"] == "WATCH_SHORT"],
+            key=lambda item: item["score"]
+        )[:limit],
+        "neutral_count": sum(
+            1 for item in results if item["signal"] == "NEUTRAL"
+        ),
+        "notice": "Experimental indicators only. No orders are placed."
+    }
+
