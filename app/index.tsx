@@ -10,7 +10,6 @@ import {
   View,
 } from "react-native";
 
-// NEXUS AI PRODUCTION BACKEND
 const API_URL = "https://nexus-ai-api-rtqd.onrender.com";
 
 type Market = {
@@ -24,6 +23,23 @@ type Overview = {
   market_count: number;
   gainers: Market[];
   losers: Market[];
+};
+
+type Signal = {
+  market: string;
+  price: number;
+  change_24h_percent: number;
+  volume_24h: number;
+  score: number;
+  signal: "WATCH_LONG" | "WATCH_SHORT" | "NEUTRAL";
+  reason: string;
+};
+
+type SignalsResponse = {
+  market_count_scanned: number;
+  watch_long: Signal[];
+  watch_short: Signal[];
+  neutral_count: number;
 };
 
 function formatPrice(value: number) {
@@ -84,46 +100,137 @@ function MarketRow({
   );
 }
 
+function SignalRow({ item }: { item: Signal }) {
+  const isLong = item.signal === "WATCH_LONG";
+  const isShort = item.signal === "WATCH_SHORT";
+  const signalColor = isLong
+    ? "#35D6A0"
+    : isShort
+      ? "#FF7185"
+      : "#A9BCFF";
+
+  return (
+    <View style={styles.signalCard}>
+      <View style={styles.signalTop}>
+        <View style={styles.signalInfo}>
+          <Text style={styles.marketName}>{item.market}</Text>
+          <Text style={styles.marketPrice}>
+            ₹ {formatPrice(item.price)}
+          </Text>
+        </View>
+
+        <View
+          style={[
+            styles.signalBadge,
+            { borderColor: signalColor },
+          ]}
+        >
+          <Text style={[styles.signalBadgeText, { color: signalColor }]}>
+            {item.signal.replace("_", " ")}
+          </Text>
+        </View>
+      </View>
+
+      <View style={styles.signalStats}>
+        <View>
+          <Text style={styles.miniLabel}>SIGNAL SCORE</Text>
+          <Text style={[styles.scoreValue, { color: signalColor }]}>
+            {Number(item.score).toFixed(1)}/100
+          </Text>
+        </View>
+
+        <View>
+          <Text style={styles.miniLabel}>24H CHANGE</Text>
+          <Text
+            style={[
+              styles.scoreValue,
+              {
+                color:
+                  item.change_24h_percent >= 0
+                    ? "#35D6A0"
+                    : "#FF7185",
+              },
+            ]}
+          >
+            {item.change_24h_percent >= 0 ? "+" : ""}
+            {Number(item.change_24h_percent).toFixed(2)}%
+          </Text>
+        </View>
+
+        <View>
+          <Text style={styles.miniLabel}>24H VOLUME</Text>
+          <Text style={styles.volumeValue}>
+            {formatVolume(item.volume_24h)}
+          </Text>
+        </View>
+      </View>
+
+      <Text style={styles.signalReason}>{item.reason}</Text>
+    </View>
+  );
+}
+
 export default function HomeScreen() {
   const [data, setData] = useState<Overview | null>(null);
+  const [signals, setSignals] = useState<SignalsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
+  const [signalError, setSignalError] = useState("");
 
-  const loadMarkets = useCallback(async () => {
+  const loadDashboard = useCallback(async () => {
     try {
       setError("");
+      setSignalError("");
 
-      const response = await fetch(
+      const overviewResponse = await fetch(
         `${API_URL}/api/v1/overview?limit=8`
       );
 
-      if (!response.ok) {
-        throw new Error(`Server error: ${response.status}`);
+      if (!overviewResponse.ok) {
+        throw new Error(`Server error: ${overviewResponse.status}`);
       }
 
-      const result: Overview = await response.json();
-
-      setData(result);
+      const overviewResult: Overview = await overviewResponse.json();
+      setData(overviewResult);
     } catch (err) {
       setError(
         err instanceof Error
           ? err.message
           : "Unable to connect to Nexus AI API"
       );
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
     }
+
+    try {
+      const signalResponse = await fetch(
+        `${API_URL}/api/v1/signals?limit=10`
+      );
+
+      if (!signalResponse.ok) {
+        throw new Error(`Signal API error: ${signalResponse.status}`);
+      }
+
+      const signalResult: SignalsResponse = await signalResponse.json();
+      setSignals(signalResult);
+    } catch (err) {
+      setSignalError(
+        err instanceof Error
+          ? err.message
+          : "Unable to load market signals"
+      );
+    }
+
+    setLoading(false);
+    setRefreshing(false);
   }, []);
 
   useEffect(() => {
-    loadMarkets();
-  }, [loadMarkets]);
+    loadDashboard();
+  }, [loadDashboard]);
 
   const onRefresh = () => {
     setRefreshing(true);
-    loadMarkets();
+    loadDashboard();
   };
 
   return (
@@ -237,6 +344,74 @@ export default function HomeScreen() {
               />
             ))}
 
+            <View style={styles.signalSection}>
+              <View style={styles.sectionHeader}>
+                <Text style={styles.sectionTitle}>AI Market Signals</Text>
+                <Text style={styles.sectionTag}>EXPERIMENTAL</Text>
+              </View>
+
+              <View style={styles.signalSummary}>
+                <Text style={styles.signalSummaryText}>
+                  Markets scanned: {signals?.market_count_scanned ?? "—"}
+                </Text>
+                <Text style={styles.signalSummaryText}>
+                  Neutral: {signals?.neutral_count ?? "—"}
+                </Text>
+              </View>
+
+              {signalError ? (
+                <View style={styles.errorCard}>
+                  <Text style={styles.errorTitle}>
+                    Signals unavailable
+                  </Text>
+                  <Text style={styles.errorText}>{signalError}</Text>
+                </View>
+              ) : null}
+
+              {!signals && loading ? (
+                <ActivityIndicator
+                  color="#38D6A5"
+                  style={styles.loader}
+                />
+              ) : null}
+
+              <Text style={styles.signalGroupTitle}>WATCH LONG</Text>
+
+              {signals?.watch_long?.length ? (
+                signals.watch_long.map((item, index) => (
+                  <SignalRow
+                    key={`${item.market}-long-${index}`}
+                    item={item}
+                  />
+                ))
+              ) : (
+                <Text style={styles.emptyText}>
+                  No WATCH LONG signals currently.
+                </Text>
+              )}
+
+              <Text style={styles.signalGroupTitle}>WATCH SHORT</Text>
+
+              {signals?.watch_short?.length ? (
+                signals.watch_short.map((item, index) => (
+                  <SignalRow
+                    key={`${item.market}-short-${index}`}
+                    item={item}
+                  />
+                ))
+              ) : (
+                <Text style={styles.emptyText}>
+                  No WATCH SHORT signals currently.
+                </Text>
+              )}
+
+              <Text style={styles.signalDisclaimer}>
+                Experimental indicators based on 24-hour momentum and
+                price range. These are not trade recommendations.
+                No orders are placed.
+              </Text>
+            </View>
+
             <View style={styles.safetyCard}>
               <Text style={styles.safetyTitle}>
                 NEXUS AI · SYSTEM STATUS
@@ -258,7 +433,7 @@ export default function HomeScreen() {
             </View>
 
             <Text style={styles.footer}>
-              NEXUS AI  ·  PHASE 01  ·  MARKET INTELLIGENCE
+              NEXUS AI · PHASE 01 · MARKET INTELLIGENCE
             </Text>
           </View>
         }
@@ -426,6 +601,89 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: "900",
   },
+  signalSection: {
+    marginTop: 32,
+  },
+  signalSummary: {
+    backgroundColor: "#121B2C",
+    borderRadius: 12,
+    padding: 14,
+    marginBottom: 20,
+  },
+  signalSummaryText: {
+    color: "#B1BCD0",
+    fontSize: 12,
+    marginVertical: 3,
+  },
+  signalGroupTitle: {
+    color: "#38D6A5",
+    fontSize: 12,
+    fontWeight: "900",
+    letterSpacing: 1.5,
+    marginTop: 15,
+    marginBottom: 12,
+  },
+  signalCard: {
+    backgroundColor: "#111A29",
+    borderRadius: 15,
+    padding: 16,
+    marginBottom: 10,
+    borderWidth: 1,
+    borderColor: "#26364D",
+  },
+  signalTop: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  signalInfo: {
+    flex: 1,
+  },
+  signalBadge: {
+    borderWidth: 1,
+    borderRadius: 9,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  signalBadgeText: {
+    fontSize: 10,
+    fontWeight: "900",
+  },
+  signalStats: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    marginTop: 18,
+    paddingTop: 14,
+    borderTopWidth: 1,
+    borderTopColor: "#26364D",
+  },
+  miniLabel: {
+    color: "#78869F",
+    fontSize: 9,
+    fontWeight: "800",
+    marginBottom: 6,
+  },
+  scoreValue: {
+    fontSize: 13,
+    fontWeight: "900",
+  },
+  volumeValue: {
+    color: "#B1BCD0",
+    fontSize: 12,
+    fontWeight: "800",
+  },
+  signalReason: {
+    color: "#78869F",
+    fontSize: 10,
+    marginTop: 14,
+  },
+  signalDisclaimer: {
+    color: "#8792A8",
+    fontSize: 11,
+    lineHeight: 18,
+    marginTop: 15,
+    marginBottom: 10,
+  },
   errorCard: {
     backgroundColor: "#2A1720",
     borderRadius: 15,
@@ -449,7 +707,8 @@ const styles = StyleSheet.create({
   },
   emptyText: {
     color: "#8792A8",
-    marginVertical: 20,
+    fontSize: 12,
+    marginVertical: 12,
   },
   safetyCard: {
     backgroundColor: "#121B2C",
