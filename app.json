@@ -1,3 +1,4 @@
+
 {
   "expo": {
     "name": "NEXUS AI",
@@ -14,6 +15,11 @@
     },
     "android": {
       "package": "com.nexusai.mobile"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "f8a40bb3-7b40-45a1-9670-8e34575b85c5"
+      }
     }
   }
 }
