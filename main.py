@@ -1806,3 +1806,84 @@ async def paper_close(
             "execution_enabled": False,
             "live_trading": False,
         }
+        
+# =========================================================
+# NEXUS AI - ISOLATED TAKE PROFIT SELF TEST
+# Does NOT modify account balance, positions or trade history
+# =========================================================
+
+@app.get("/api/v1/paper/tp-self-test")
+async def paper_tp_self_test():
+
+    scenarios = [
+        {
+            "name": "LONG_TP_HIT",
+            "side": "LONG",
+            "price": 110.0,
+            "take_profit": 105.0,
+            "expected": True,
+        },
+        {
+            "name": "LONG_TP_NOT_HIT",
+            "side": "LONG",
+            "price": 102.0,
+            "take_profit": 105.0,
+            "expected": False,
+        },
+        {
+            "name": "SHORT_TP_HIT",
+            "side": "SHORT",
+            "price": 90.0,
+            "take_profit": 95.0,
+            "expected": True,
+        },
+        {
+            "name": "SHORT_TP_NOT_HIT",
+            "side": "SHORT",
+            "price": 98.0,
+            "take_profit": 95.0,
+            "expected": False,
+        },
+    ]
+
+    results = []
+
+    for test in scenarios:
+
+        if test["side"] == "LONG":
+            actual = (
+                test["price"] >= test["take_profit"]
+            )
+        else:
+            actual = (
+                test["price"] <= test["take_profit"]
+            )
+
+        results.append({
+            "test": test["name"],
+            "expected": test["expected"],
+            "actual": actual,
+            "passed": actual == test["expected"],
+        })
+
+    passed = sum(
+        1 for x in results if x["passed"]
+    )
+
+    return {
+        "test_suite": "NEXUS AI Take Profit Logic",
+        "version": VERSION,
+        "status": (
+            "PASS"
+            if passed == len(results)
+            else "FAIL"
+        ),
+        "passed": passed,
+        "total": len(results),
+        "results": results,
+        "account_modified": False,
+        "positions_modified": False,
+        "trade_history_modified": False,
+        "live_trading": False,
+    }
+
