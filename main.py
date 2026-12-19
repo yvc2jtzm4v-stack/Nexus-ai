@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import os
@@ -19,12 +18,12 @@ from pydantic import BaseModel, Field
 
 
 # =========================================================
-# NEXUS AI v0.7.0
+# NEXUS AI v0.8.0
 # Persistent Paper Trading + Background Monitor
 # SIMULATION ONLY - NO LIVE ORDERS
 # =========================================================
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 BASE_URL = "https://api.coindcx.com"
 PUBLIC_URL = "https://public.coindcx.com"
 
@@ -1280,6 +1279,73 @@ def paper_pnl(
     )
 
 
+# =========================================================
+# SHARED TP/SL EXIT EVALUATOR
+# Used by monitor and isolated integration tests
+# =========================================================
+
+def evaluate_position_exit(
+    position: dict,
+    price: float
+):
+
+    if position["side"] == "LONG":
+
+        stop_hit = (
+            price <= position["stop_loss"]
+        )
+
+        target_hit = (
+            price >= position["take_profit"]
+        )
+
+    else:
+
+        stop_hit = (
+            price >= position["stop_loss"]
+        )
+
+        target_hit = (
+            price <= position["take_profit"]
+        )
+
+    if not stop_hit and not target_hit:
+        return None
+
+    reason = (
+        "STOP_LOSS"
+        if stop_hit
+        else "TAKE_PROFIT"
+    )
+
+    gross = paper_pnl(
+        position,
+        price
+    )
+
+    exit_fee = (
+        price
+        * position["quantity"]
+        * FEE_RATE
+    )
+
+    pnl = (
+        gross
+        - exit_fee
+        - position["entry_fee"]
+    )
+
+    return {
+        **position,
+        "exit_price": price,
+        "exit_fee": round(exit_fee, 6),
+        "realized_pnl": round(pnl, 6),
+        "status": "CLOSED",
+        "close_reason": reason,
+        "closed_at": int(time.time()),
+    }
+
+
 def account_summary(state: dict):
 
     positions = state["positions"].values()
@@ -1377,55 +1443,16 @@ async def refresh_positions():
                 6
             )
 
-            if position["side"] == "LONG":
+            closed = evaluate_position_exit(
+                position,
+                price
+            )
 
-                stop_hit = (
-                    price <= position["stop_loss"]
+            if closed is not None:
+
+                paper_state["realized_pnl"] += (
+                    closed["realized_pnl"]
                 )
-
-                target_hit = (
-                    price >= position["take_profit"]
-                )
-
-            else:
-
-                stop_hit = (
-                    price >= position["stop_loss"]
-                )
-
-                target_hit = (
-                    price <= position["take_profit"]
-                )
-
-            if stop_hit or target_hit:
-
-                reason = (
-                    "STOP_LOSS"
-                    if stop_hit
-                    else "TAKE_PROFIT"
-                )
-
-                pnl = (
-                    gross
-                    - exit_fee
-                    - position["entry_fee"]
-                )
-
-                closed = {
-                    **position,
-                    "exit_price": price,
-                    "exit_fee": round(
-                        exit_fee, 6
-                    ),
-                    "realized_pnl": round(
-                        pnl, 6
-                    ),
-                    "status": "CLOSED",
-                    "close_reason": reason,
-                    "closed_at": int(time.time()),
-                }
-
-                paper_state["realized_pnl"] += pnl
 
                 paper_state["trades"].insert(
                     0,
@@ -1806,72 +1833,118 @@ async def paper_close(
             "execution_enabled": False,
             "live_trading": False,
         }
-        
+
+
 # =========================================================
-# NEXUS AI - ISOLATED TAKE PROFIT SELF TEST
-# Does NOT modify account balance, positions or trade history
+# NEXUS AI v0.8.0 - TP/SL INTEGRATION SELF TEST
+# Uses the same evaluator as the live paper monitor.
+# Does NOT modify account, positions, trades or database.
+# Does NOT contact the exchange.
 # =========================================================
 
 @app.get("/api/v1/paper/tp-self-test")
 async def paper_tp_self_test():
 
+    base = {
+        "entry_price": 100.0,
+        "quantity": 1.0,
+        "entry_fee": 0.1,
+        "stop_loss": 95.0,
+        "take_profit": 105.0,
+    }
+
     scenarios = [
         {
             "name": "LONG_TP_HIT",
-            "side": "LONG",
-            "price": 110.0,
-            "take_profit": 105.0,
-            "expected": True,
+            "position": {
+                **base,
+                "side": "LONG",
+            },
+            "price": 106.0,
+            "expected": "TAKE_PROFIT",
         },
         {
             "name": "LONG_TP_NOT_HIT",
-            "side": "LONG",
+            "position": {
+                **base,
+                "side": "LONG",
+            },
             "price": 102.0,
-            "take_profit": 105.0,
-            "expected": False,
+            "expected": None,
         },
         {
             "name": "SHORT_TP_HIT",
-            "side": "SHORT",
-            "price": 90.0,
-            "take_profit": 95.0,
-            "expected": True,
+            "position": {
+                **base,
+                "side": "SHORT",
+                "stop_loss": 105.0,
+                "take_profit": 95.0,
+            },
+            "price": 94.0,
+            "expected": "TAKE_PROFIT",
         },
         {
             "name": "SHORT_TP_NOT_HIT",
-            "side": "SHORT",
+            "position": {
+                **base,
+                "side": "SHORT",
+                "stop_loss": 105.0,
+                "take_profit": 95.0,
+            },
             "price": 98.0,
-            "take_profit": 95.0,
-            "expected": False,
+            "expected": None,
+        },
+        {
+            "name": "LONG_STOP_LOSS_HIT",
+            "position": {
+                **base,
+                "side": "LONG",
+            },
+            "price": 94.0,
+            "expected": "STOP_LOSS",
+        },
+        {
+            "name": "STOP_LOSS_PRECEDENCE",
+            "position": {
+                **base,
+                "side": "LONG",
+                "stop_loss": 105.0,
+                "take_profit": 100.0,
+            },
+            "price": 103.0,
+            "expected": "STOP_LOSS",
         },
     ]
 
     results = []
 
-    for test in scenarios:
+    for scenario in scenarios:
 
-        if test["side"] == "LONG":
-            actual = (
-                test["price"] >= test["take_profit"]
-            )
-        else:
-            actual = (
-                test["price"] <= test["take_profit"]
-            )
+        closed = evaluate_position_exit(
+            scenario["position"],
+            scenario["price"]
+        )
+
+        actual = (
+            closed["close_reason"]
+            if closed is not None
+            else None
+        )
 
         results.append({
-            "test": test["name"],
-            "expected": test["expected"],
+            "test": scenario["name"],
+            "expected": scenario["expected"],
             "actual": actual,
-            "passed": actual == test["expected"],
+            "passed": actual == scenario["expected"],
         })
 
     passed = sum(
-        1 for x in results if x["passed"]
+        1 for result in results
+        if result["passed"]
     )
 
     return {
-        "test_suite": "NEXUS AI Take Profit Logic",
+        "test_suite": "NEXUS AI TP/SL Monitor Integration",
         "version": VERSION,
         "status": (
             "PASS"
@@ -1884,6 +1957,7 @@ async def paper_tp_self_test():
         "account_modified": False,
         "positions_modified": False,
         "trade_history_modified": False,
+        "database_modified": False,
+        "exchange_contacted": False,
         "live_trading": False,
     }
-
