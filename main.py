@@ -21,7 +21,7 @@ BASE_URL = "https://api.coindcx.com"
 PUBLIC_URL = "https://public.coindcx.com"
 TIMEOUT = httpx.Timeout(20.0, connect=5.0)
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 MARGIN_CURRENCY = "USDT"
 
 TEST_PAIRS = {
@@ -174,8 +174,12 @@ async def overview(limit: int = Query(10, ge=1, le=50)):
 
     return {
         "market_count": len(rows),
-        "gainers": sorted(rows, key=lambda x: x["change_24h"], reverse=True)[:limit],
-        "losers": sorted(rows, key=lambda x: x["change_24h"])[:limit],
+        "gainers": sorted(
+            rows, key=lambda x: x["change_24h"], reverse=True
+        )[:limit],
+        "losers": sorted(
+            rows, key=lambda x: x["change_24h"]
+        )[:limit],
     }
 
 
@@ -233,9 +237,15 @@ async def spot_signals(limit: int = Query(20, ge=1, le=100)):
         "engine": "NEXUS AI Spot Signal Engine",
         "version": VERSION,
         "market_count_scanned": len(results),
-        "watch_long": [x for x in results if x["signal"] == "WATCH_LONG"][:limit],
-        "watch_short": [x for x in results if x["signal"] == "WATCH_SHORT"][:limit],
-        "neutral_count": sum(x["signal"] == "NEUTRAL" for x in results),
+        "watch_long": [
+            x for x in results if x["signal"] == "WATCH_LONG"
+        ][:limit],
+        "watch_short": [
+            x for x in results if x["signal"] == "WATCH_SHORT"
+        ][:limit],
+        "neutral_count": sum(
+            x["signal"] == "NEUTRAL" for x in results
+        ),
         "mode": "analysis_only",
     }
 
@@ -259,6 +269,7 @@ async def get_active_futures() -> list:
 @app.get("/api/v1/futures/instruments")
 async def futures_instruments():
     instruments = await get_active_futures()
+
     return {
         "count": len(instruments),
         "margin_currency": MARGIN_CURRENCY,
@@ -276,6 +287,7 @@ async def get_futures_market_data() -> dict:
         raise HTTPException(502, "Unexpected Futures price response")
 
     prices = snapshot.get("prices") or {}
+
     if not isinstance(prices, dict):
         raise HTTPException(502, "Invalid Futures prices data")
 
@@ -283,6 +295,7 @@ async def get_futures_market_data() -> dict:
 
     for pair in instruments:
         item = prices.get(pair)
+
         if not isinstance(item, dict):
             continue
 
@@ -309,7 +322,11 @@ async def get_futures_market_data() -> dict:
 @app.get("/api/v1/futures/overview")
 async def futures_overview(limit: int = Query(20, ge=1, le=500)):
     data = await get_futures_market_data()
-    rows = sorted(data["markets"], key=lambda x: x["volume_24h"], reverse=True)
+    rows = sorted(
+        data["markets"],
+        key=lambda x: x["volume_24h"],
+        reverse=True,
+    )
 
     return {
         "active_instruments": data["active_count"],
@@ -335,31 +352,51 @@ def analyse_futures_row(row: dict, median_volume: float) -> dict:
     warnings = []
 
     if price <= 0 or volume <= 0 or high <= low:
-        return {**row, "signal": "DATA_INVALID", "data_quality": "INVALID"}
+        return {
+            **row,
+            "signal": "DATA_INVALID",
+            "data_quality": "INVALID",
+        }
 
     raw_position = (price - low) / (high - low)
 
     if raw_position < -0.005 or raw_position > 1.005:
-        return {**row, "signal": "DATA_INVALID", "data_quality": "INVALID"}
+        return {
+            **row,
+            "signal": "DATA_INVALID",
+            "data_quality": "INVALID",
+        }
 
     position = clamp(raw_position, 0, 1)
     momentum = math.tanh(change / 5.0) * 25
     range_points = (position - 0.5) * 20
     funding_points = clamp(-funding * 50000, -5, 5)
 
-    score = round(clamp(50 + momentum + range_points + funding_points, 0, 100), 2)
+    score = round(
+        clamp(50 + momentum + range_points + funding_points, 0, 100),
+        2,
+    )
 
     volume_ratio = volume / median_volume if median_volume else None
+
     if volume_ratio is not None and volume_ratio < 0.25:
         warnings.append("LOW_RELATIVE_VOLUME")
 
-    mark_deviation = abs(mark - price) / price * 100 if mark > 0 else None
+    mark_deviation = (
+        abs(mark - price) / price * 100 if mark > 0 else None
+    )
+
     if mark_deviation is None:
         warnings.append("MISSING_MARK_PRICE")
     elif mark_deviation > 2:
         warnings.append("MARK_LAST_PRICE_DIVERGENCE")
 
-    signal = "WATCH_LONG" if score >= 70 else "WATCH_SHORT" if score <= 30 else "NEUTRAL"
+    signal = (
+        "WATCH_LONG" if score >= 70
+        else "WATCH_SHORT" if score <= 30
+        else "NEUTRAL"
+    )
+
     if warnings:
         signal = "REVIEW"
 
@@ -367,8 +404,14 @@ def analyse_futures_row(row: dict, median_volume: float) -> dict:
         **row,
         "range_position": round(position, 5),
         "score": score,
-        "volume_ratio_vs_median": round(volume_ratio, 3) if volume_ratio is not None else None,
-        "mark_deviation_percent": round(mark_deviation, 4) if mark_deviation is not None else None,
+        "volume_ratio_vs_median": (
+            round(volume_ratio, 3)
+            if volume_ratio is not None else None
+        ),
+        "mark_deviation_percent": (
+            round(mark_deviation, 4)
+            if mark_deviation is not None else None
+        ),
         "signal": signal,
         "data_quality": "REVIEW" if warnings else "OK",
         "warnings": warnings,
@@ -378,10 +421,20 @@ def analyse_futures_row(row: dict, median_volume: float) -> dict:
 @app.get("/api/v1/futures/signals")
 async def futures_signals(limit: int = Query(20, ge=1, le=100)):
     data = await get_futures_market_data()
-    volumes = [x["volume_24h"] for x in data["markets"] if x["volume_24h"] > 0]
+
+    volumes = [
+        x["volume_24h"]
+        for x in data["markets"]
+        if x["volume_24h"] > 0
+    ]
+
     median_volume = statistics.median(volumes) if volumes else 0
 
-    rows = [analyse_futures_row(x, median_volume) for x in data["markets"]]
+    rows = [
+        analyse_futures_row(x, median_volume)
+        for x in data["markets"]
+    ]
+
     valid = [x for x in rows if x.get("data_quality") == "OK"]
     review = [x for x in rows if x.get("data_quality") == "REVIEW"]
 
@@ -393,9 +446,18 @@ async def futures_signals(limit: int = Query(20, ge=1, le=100)):
         "valid_count": len(valid),
         "review_count": len(review),
         "invalid_count": len(rows) - len(valid) - len(review),
-        "watch_long": sorted([x for x in valid if x["signal"] == "WATCH_LONG"], key=lambda x: x["score"], reverse=True)[:limit],
-        "watch_short": sorted([x for x in valid if x["signal"] == "WATCH_SHORT"], key=lambda x: x["score"])[:limit],
-        "neutral_count": sum(x["signal"] == "NEUTRAL" for x in valid),
+        "watch_long": sorted(
+            [x for x in valid if x["signal"] == "WATCH_LONG"],
+            key=lambda x: x["score"],
+            reverse=True,
+        )[:limit],
+        "watch_short": sorted(
+            [x for x in valid if x["signal"] == "WATCH_SHORT"],
+            key=lambda x: x["score"],
+        )[:limit],
+        "neutral_count": sum(
+            x["signal"] == "NEUTRAL" for x in valid
+        ),
         "review_samples": review[:limit],
         "mode": "analysis_only",
     }
@@ -405,7 +467,11 @@ async def futures_signals(limit: int = Query(20, ge=1, le=100)):
 # CANDLES AND MULTI-TIMEFRAME STRATEGY
 # =========================================================
 
-async def get_futures_candles(pair: str, candle_count: int = 250) -> list[dict]:
+async def get_futures_candles(
+    pair: str,
+    candle_count: int = 250,
+) -> list[dict]:
+
     if pair not in TEST_PAIRS.values():
         raise HTTPException(400, "Only BTC and ETH test pairs are enabled")
 
@@ -426,6 +492,7 @@ async def get_futures_candles(pair: str, candle_count: int = 250) -> list[dict]:
         raise HTTPException(502, "Unexpected Futures candlestick response")
 
     raw = data.get("data", [])
+
     if not isinstance(raw, list):
         raise HTTPException(502, "Invalid candle data")
 
@@ -451,8 +518,16 @@ async def get_futures_candles(pair: str, candle_count: int = 250) -> list[dict]:
             unique[candle["time"]] = candle
 
     current_bucket = int(time.time() // 300) * 300000
-    candles = sorted(unique.values(), key=lambda x: x["time"])
-    candles = [x for x in candles if x["time"] < current_bucket]
+
+    candles = sorted(
+        unique.values(),
+        key=lambda x: x["time"],
+    )
+
+    candles = [
+        x for x in candles
+        if x["time"] < current_bucket
+    ]
 
     return candles[-candle_count:]
 
@@ -468,7 +543,12 @@ def aggregate_15m(candles: list[dict]) -> list[dict]:
 
     for bucket, group in sorted(groups.items()):
         group.sort(key=lambda x: x["time"])
-        expected = [bucket, bucket + 300000, bucket + 600000]
+
+        expected = [
+            bucket,
+            bucket + 300000,
+            bucket + 600000,
+        ]
 
         if [x["time"] for x in group] != expected:
             continue
@@ -483,7 +563,11 @@ def aggregate_15m(candles: list[dict]) -> list[dict]:
         })
 
     current_bucket = int(time.time() // 900) * 900000
-    return [x for x in result if x["time"] < current_bucket]
+
+    return [
+        x for x in result
+        if x["time"] < current_bucket
+    ]
 
 
 def calculate_ema(values: list[float], period: int) -> float | None:
@@ -494,12 +578,19 @@ def calculate_ema(values: list[float], period: int) -> float | None:
     result = sum(values[:period]) / period
 
     for value in values[period:]:
-        result = value * multiplier + result * (1 - multiplier)
+        result = (
+            value * multiplier
+            + result * (1 - multiplier)
+        )
 
     return result
 
 
-def calculate_rsi(values: list[float], period: int = 14) -> float | None:
+def calculate_rsi(
+    values: list[float],
+    period: int = 14,
+) -> float | None:
+
     if len(values) <= period:
         return None
 
@@ -515,17 +606,27 @@ def calculate_rsi(values: list[float], period: int = 14) -> float | None:
     avg_loss = sum(losses[:period]) / period
 
     for i in range(period, len(gains)):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+        avg_gain = (
+            avg_gain * (period - 1) + gains[i]
+        ) / period
+
+        avg_loss = (
+            avg_loss * (period - 1) + losses[i]
+        ) / period
 
     if avg_loss == 0:
         return 100.0
 
     rs = avg_gain / avg_loss
+
     return 100 - 100 / (1 + rs)
 
 
-def calculate_atr(candles: list[dict], period: int = 14) -> float | None:
+def calculate_atr(
+    candles: list[dict],
+    period: int = 14,
+) -> float | None:
+
     if len(candles) <= period:
         return None
 
@@ -544,22 +645,34 @@ def calculate_atr(candles: list[dict], period: int = 14) -> float | None:
     atr = sum(ranges[:period]) / period
 
     for value in ranges[period:]:
-        atr = (atr * (period - 1) + value) / period
+        atr = (
+            atr * (period - 1) + value
+        ) / period
 
     return atr
 
 
 def analyse_timeframe(candles: list[dict]) -> dict:
     closes = [x["close"] for x in candles]
+
     fast = calculate_ema(closes, 9)
     slow = calculate_ema(closes, 21)
     rsi = calculate_rsi(closes, 14)
     atr = calculate_atr(candles, 14)
 
-    if any(x is None for x in (fast, slow, rsi, atr)):
-        return {"ready": False, "candle_count": len(candles)}
+    if any(
+        x is None for x in (fast, slow, rsi, atr)
+    ):
+        return {
+            "ready": False,
+            "candle_count": len(candles),
+        }
 
-    trend = "BULLISH" if fast > slow else "BEARISH" if fast < slow else "SIDEWAYS"
+    trend = (
+        "BULLISH" if fast > slow
+        else "BEARISH" if fast < slow
+        else "SIDEWAYS"
+    )
 
     return {
         "ready": True,
@@ -589,10 +702,20 @@ def build_strategy_signal(a5: dict, a15: dict) -> dict:
 
     rsi = a5["rsi_14"]
 
-    if a5["trend"] == "BULLISH" and a15["trend"] == "BULLISH" and 50 <= rsi <= 70:
+    if (
+        a5["trend"] == "BULLISH"
+        and a15["trend"] == "BULLISH"
+        and 50 <= rsi <= 70
+    ):
         signal = "WATCH_LONG"
-    elif a5["trend"] == "BEARISH" and a15["trend"] == "BEARISH" and 30 <= rsi <= 50:
+
+    elif (
+        a5["trend"] == "BEARISH"
+        and a15["trend"] == "BEARISH"
+        and 30 <= rsi <= 50
+    ):
         signal = "WATCH_SHORT"
+
     else:
         return result
 
@@ -624,11 +747,13 @@ def build_strategy_signal(a5: dict, a15: dict) -> dict:
 
 async def get_strategy(asset: str) -> dict:
     pair = TEST_PAIRS[asset]
+
     candles5 = await get_futures_candles(pair, 250)
     candles15 = aggregate_15m(candles5)
 
     a5 = analyse_timeframe(candles5)
     a15 = analyse_timeframe(candles15)
+
     strategy = build_strategy_signal(a5, a15)
 
     return {
@@ -642,7 +767,9 @@ async def get_strategy(asset: str) -> dict:
 
 
 @app.get("/api/v1/futures/strategy/test")
-async def strategy_test(asset: str = Query("BTC", pattern="^(BTC|ETH)$")):
+async def strategy_test(
+    asset: str = Query("BTC", pattern="^(BTC|ETH)$")
+):
     return {
         "engine": "NEXUS AI Multi-Timeframe Strategy",
         "version": VERSION,
@@ -680,14 +807,18 @@ paper_lock = asyncio.Lock()
 
 def paper_pnl(position: dict, price: float) -> float:
     direction = 1 if position["side"] == "LONG" else -1
-    return (price - position["entry_price"]) * position["quantity"] * direction
+
+    return (
+        (price - position["entry_price"])
+        * position["quantity"]
+        * direction
+    )
 
 
 def paper_account() -> dict:
-    balance = PAPER_STARTING_BALANCE + paper_state["realized_pnl"]
-
     used_margin = sum(
-        p["margin"] for p in paper_state["positions"].values()
+        p["margin"]
+        for p in paper_state["positions"].values()
     )
 
     unrealized = sum(
@@ -695,13 +826,24 @@ def paper_account() -> dict:
         for p in paper_state["positions"].values()
     )
 
+    balance = (
+        PAPER_STARTING_BALANCE
+        + paper_state["realized_pnl"]
+    )
+
+    equity = balance + unrealized
+
     return {
         "currency": "USDT",
         "starting_balance": PAPER_STARTING_BALANCE,
-        "realized_pnl": round(paper_state["realized_pnl"], 6),
+        "realized_pnl": round(
+            paper_state["realized_pnl"], 6
+        ),
         "unrealized_pnl": round(unrealized, 6),
-        "equity": round(balance + unrealized, 6),
-        "available_balance": round(balance - used_margin, 6),
+        "equity": round(equity, 6),
+        "available_balance": round(
+            equity - used_margin, 6
+        ),
         "used_margin": round(used_margin, 6),
         "open_positions": len(paper_state["positions"]),
         "closed_trades": len(paper_state["trades"]),
@@ -713,6 +855,7 @@ async def refresh_paper_positions():
         return
 
     data = await get_futures_market_data()
+
     prices = {
         x["pair"]: x["last_price"]
         for x in data["markets"]
@@ -720,17 +863,30 @@ async def refresh_paper_positions():
     }
 
     async with paper_lock:
-        for trade_id, position in list(paper_state["positions"].items()):
+        for trade_id, position in list(
+            paper_state["positions"].items()
+        ):
             price = prices.get(position["pair"])
+
             if not price:
                 continue
 
             position["mark_price"] = price
-            gross_pnl = paper_pnl(position, price)
-            estimated_exit_fee = price * position["quantity"] * PAPER_FEE_RATE
 
+            gross_pnl = paper_pnl(position, price)
+
+            estimated_exit_fee = (
+                price
+                * position["quantity"]
+                * PAPER_FEE_RATE
+            )
+
+            # Entry fee + estimated exit fee included.
             position["unrealized_pnl"] = round(
-                gross_pnl - estimated_exit_fee, 6
+                gross_pnl
+                - estimated_exit_fee
+                - position["entry_fee"],
+                6,
             )
 
             if position["side"] == "LONG":
@@ -741,13 +897,27 @@ async def refresh_paper_positions():
                 target_hit = price <= position["take_profit"]
 
             if stop_hit or target_hit:
-                reason = "STOP_LOSS" if stop_hit else "TAKE_PROFIT"
-                exit_fee = price * position["quantity"] * PAPER_FEE_RATE
-                pnl = gross_pnl - exit_fee - position["entry_fee"]
+                reason = (
+                    "STOP_LOSS" if stop_hit
+                    else "TAKE_PROFIT"
+                )
+
+                exit_fee = (
+                    price
+                    * position["quantity"]
+                    * PAPER_FEE_RATE
+                )
+
+                pnl = (
+                    gross_pnl
+                    - exit_fee
+                    - position["entry_fee"]
+                )
 
                 closed = {
                     **position,
                     "exit_price": price,
+                    "exit_fee": round(exit_fee, 6),
                     "realized_pnl": round(pnl, 6),
                     "status": "CLOSED",
                     "close_reason": reason,
@@ -756,6 +926,7 @@ async def refresh_paper_positions():
 
                 paper_state["realized_pnl"] += pnl
                 paper_state["trades"].insert(0, closed)
+
                 del paper_state["positions"][trade_id]
 
 
@@ -766,7 +937,7 @@ async def paper_status():
     async with paper_lock:
         return {
             "engine": "NEXUS AI Paper Trading",
-            "version": "1.0.0",
+            "version": "1.1.0",
             "mode": "simulation_only",
             "storage": "in_memory_resets_on_restart",
             "execution_enabled": False,
@@ -777,7 +948,10 @@ async def paper_status():
                 "max_leverage": PAPER_MAX_LEVERAGE,
                 "allowed_assets": ["BTC", "ETH"],
             },
-            "notice": "Simulated trades only. Fees estimated; slippage and funding are not modelled.",
+            "notice": (
+                "Simulated trades only. Fees estimated; "
+                "slippage and funding are not modelled."
+            ),
         }
 
 
@@ -787,13 +961,17 @@ async def paper_positions():
 
     async with paper_lock:
         return {
-            "positions": list(paper_state["positions"].values()),
+            "positions": list(
+                paper_state["positions"].values()
+            ),
             "account": paper_account(),
         }
 
 
 @app.get("/api/v1/paper/trades")
-async def paper_trades(limit: int = Query(50, ge=1, le=200)):
+async def paper_trades(
+    limit: int = Query(50, ge=1, le=200)
+):
     async with paper_lock:
         return {
             "trades": paper_state["trades"][:limit],
@@ -804,8 +982,8 @@ async def paper_trades(limit: int = Query(50, ge=1, le=200)):
 @app.post("/api/v1/paper/open")
 async def paper_open(request: PaperOpenRequest):
     asset = request.asset
-    strategy = await get_strategy(asset)
 
+    strategy = await get_strategy(asset)
     signal = strategy["signal"]
 
     if signal not in ("WATCH_LONG", "WATCH_SHORT"):
@@ -821,27 +999,54 @@ async def paper_open(request: PaperOpenRequest):
     entry = to_float(strategy["entry_reference"])
     stop = to_float(strategy["stop_loss_reference"])
     target = to_float(strategy["take_profit_reference"])
+
     distance = abs(entry - stop)
 
     if entry <= 0 or distance <= 0 or target <= 0:
-        raise HTTPException(422, "Invalid strategy reference prices.")
+        raise HTTPException(
+            422,
+            "Invalid strategy reference prices.",
+        )
 
     async with paper_lock:
         if any(
             p["asset"] == asset
             for p in paper_state["positions"].values()
         ):
-            raise HTTPException(409, "A position for this asset is already open.")
+            raise HTTPException(
+                409,
+                "A position for this asset is already open.",
+            )
 
         account = paper_account()
-        risk_amount = account["equity"] * request.risk_percent / 100
-        quantity = risk_amount / distance
+
+        risk_amount = (
+            account["equity"]
+            * request.risk_percent
+            / 100
+        )
+
+        # Risk-based position sizing.
+        raw_quantity = risk_amount / distance
+
+        # Round quantity first, then recalculate all values.
+        quantity = round(raw_quantity, 8)
+
+        if quantity <= 0:
+            raise HTTPException(
+                422,
+                "Calculated position quantity is too small.",
+            )
+
         notional = quantity * entry
         margin = notional / request.leverage
         entry_fee = notional * PAPER_FEE_RATE
 
         if margin + entry_fee > account["available_balance"]:
-            raise HTTPException(409, "Insufficient virtual available balance.")
+            raise HTTPException(
+                409,
+                "Insufficient virtual available balance.",
+            )
 
         trade_id = paper_state["next_id"]
         paper_state["next_id"] += 1
@@ -850,13 +1055,16 @@ async def paper_open(request: PaperOpenRequest):
             "trade_id": trade_id,
             "asset": asset,
             "pair": TEST_PAIRS[asset],
-            "side": "LONG" if signal == "WATCH_LONG" else "SHORT",
+            "side": (
+                "LONG" if signal == "WATCH_LONG"
+                else "SHORT"
+            ),
             "signal": signal,
             "entry_price": entry,
             "mark_price": entry,
             "stop_loss": stop,
             "take_profit": target,
-            "quantity": round(quantity, 8),
+            "quantity": quantity,
             "notional": round(notional, 6),
             "leverage": request.leverage,
             "margin": round(margin, 6),
@@ -871,7 +1079,9 @@ async def paper_open(request: PaperOpenRequest):
         paper_state["positions"][trade_id] = position
 
         return {
-            "message": "Paper position opened. No exchange order was sent.",
+            "message": (
+                "Paper position opened. No exchange order was sent."
+            ),
             "position": position,
             "account": paper_account(),
             "execution_enabled": False,
@@ -884,15 +1094,34 @@ async def paper_close(request: PaperCloseRequest):
     await refresh_paper_positions()
 
     async with paper_lock:
-        position = paper_state["positions"].get(request.trade_id)
+        position = paper_state["positions"].get(
+            request.trade_id
+        )
 
         if not position:
-            raise HTTPException(404, "Open paper trade not found.")
+            raise HTTPException(
+                404,
+                "Open paper trade not found.",
+            )
 
         exit_price = position["mark_price"]
-        gross_pnl = paper_pnl(position, exit_price)
-        exit_fee = exit_price * position["quantity"] * PAPER_FEE_RATE
-        pnl = gross_pnl - exit_fee - position["entry_fee"]
+
+        gross_pnl = paper_pnl(
+            position,
+            exit_price,
+        )
+
+        exit_fee = (
+            exit_price
+            * position["quantity"]
+            * PAPER_FEE_RATE
+        )
+
+        pnl = (
+            gross_pnl
+            - exit_fee
+            - position["entry_fee"]
+        )
 
         closed = {
             **position,
@@ -906,10 +1135,13 @@ async def paper_close(request: PaperCloseRequest):
 
         paper_state["realized_pnl"] += pnl
         paper_state["trades"].insert(0, closed)
+
         del paper_state["positions"][request.trade_id]
 
         return {
-            "message": "Paper position closed. No exchange order was sent.",
+            "message": (
+                "Paper position closed. No exchange order was sent."
+            ),
             "trade": closed,
             "account": paper_account(),
             "execution_enabled": False,
