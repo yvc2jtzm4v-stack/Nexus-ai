@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import os
@@ -18,13 +19,15 @@ from pydantic import BaseModel, Field
 
 
 # =========================================================
-# NEXUS AI v0.6.0
-# Neon persistent paper trading - simulation only
+# NEXUS AI v0.7.0
+# Persistent Paper Trading + Background Monitor
+# SIMULATION ONLY - NO LIVE ORDERS
 # =========================================================
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 BASE_URL = "https://api.coindcx.com"
 PUBLIC_URL = "https://public.coindcx.com"
+
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 TIMEOUT = httpx.Timeout(20.0, connect=5.0)
@@ -33,6 +36,8 @@ STARTING_BALANCE = 1000.0
 MAX_RISK_PERCENT = 1.0
 MAX_LEVERAGE = 3
 FEE_RATE = 0.0005
+
+MONITOR_INTERVAL_SECONDS = 10
 
 TEST_PAIRS = {
     "BTC": "B-BTC_USDT",
@@ -54,7 +59,12 @@ app.add_middleware(
 )
 
 paper_lock = asyncio.Lock()
+
 database_ready = False
+monitor_task: asyncio.Task | None = None
+monitor_running = False
+monitor_last_check: int | None = None
+monitor_last_error: str | None = None
 
 DEFAULT_STATE = {
     "starting_balance": STARTING_BALANCE,
@@ -63,6 +73,8 @@ DEFAULT_STATE = {
     "trades": [],
     "next_id": 1,
 }
+
+paper_state = DEFAULT_STATE.copy()
 
 
 # =========================================================
@@ -127,7 +139,13 @@ def load_state() -> dict:
         state = row["state"]
 
         if not isinstance(state, dict):
-            raise RuntimeError("Invalid paper state in database")
+            raise RuntimeError("Invalid paper state")
+
+        state.setdefault("starting_balance", STARTING_BALANCE)
+        state.setdefault("realized_pnl", 0.0)
+        state.setdefault("positions", {})
+        state.setdefault("trades", [])
+        state.setdefault("next_id", 1)
 
         return state
 
@@ -147,39 +165,112 @@ def save_state(state: dict):
         """, (Jsonb(state),))
 
 
-paper_state = DEFAULT_STATE.copy()
+def require_database():
+    if not database_ready:
+        raise HTTPException(
+            status_code=503,
+            detail="Neon database unavailable. Paper trading disabled."
+        )
 
+
+# =========================================================
+# STARTUP / SHUTDOWN / BACKGROUND MONITOR
+# =========================================================
 
 @app.on_event("startup")
 async def startup():
-    global paper_state
+    global paper_state, monitor_task, monitor_last_error
 
     await asyncio.to_thread(init_database)
 
     if database_ready:
         try:
             paper_state = await asyncio.to_thread(load_state)
-            print("NEXUS: Neon paper state restored")
+            print("NEXUS: Neon state restored")
+
+            monitor_task = asyncio.create_task(
+                paper_monitor_loop()
+            )
+
+            print("NEXUS: Background paper monitor started")
+
         except Exception as exc:
-            print("NEXUS: State restore failed:", str(exc))
+            monitor_last_error = str(exc)[:500]
+            print("NEXUS STARTUP ERROR:", monitor_last_error)
 
 
-def require_database():
-    if not database_ready:
-        raise HTTPException(
-            status_code=503,
-            detail="Neon database unavailable. Paper trading is disabled."
-        )
+@app.on_event("shutdown")
+async def shutdown():
+    global monitor_task
+
+    if monitor_task:
+        monitor_task.cancel()
+
+        try:
+            await monitor_task
+        except asyncio.CancelledError:
+            pass
+
+        monitor_task = None
+
+
+async def paper_monitor_loop():
+    global monitor_running
+    global monitor_last_check
+    global monitor_last_error
+
+    monitor_running = True
+    print("NEXUS MONITOR: RUNNING")
+
+    try:
+        while True:
+            try:
+                if database_ready:
+                    await refresh_positions()
+
+                monitor_last_check = int(time.time())
+                monitor_last_error = None
+
+            except asyncio.CancelledError:
+                raise
+
+            except Exception as exc:
+                monitor_last_check = int(time.time())
+                monitor_last_error = str(exc)[:500]
+
+                print(
+                    "NEXUS MONITOR ERROR:",
+                    monitor_last_error
+                )
+
+            await asyncio.sleep(
+                MONITOR_INTERVAL_SECONDS
+            )
+
+    finally:
+        monitor_running = False
+        print("NEXUS MONITOR: STOPPED")
 
 
 # =========================================================
 # COMMON HELPERS
 # =========================================================
 
-async def request_json(url: str, params: dict | None = None) -> Any:
+async def request_json(
+    url: str,
+    params: dict | None = None
+) -> Any:
+
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-            response = await client.get(url, params=params)
+        async with httpx.AsyncClient(
+            timeout=TIMEOUT
+        ) as client:
+
+            response = await client.get(
+                url,
+                params=params
+            )
+
             response.raise_for_status()
             return response.json()
 
@@ -191,11 +282,15 @@ async def request_json(url: str, params: dict | None = None) -> Any:
 
 
 async def get_json(path: str):
-    return await request_json(f"{BASE_URL}{path}")
+    return await request_json(
+        f"{BASE_URL}{path}"
+    )
 
 
 async def get_public_json(path: str):
-    return await request_json(f"{PUBLIC_URL}{path}")
+    return await request_json(
+        f"{PUBLIC_URL}{path}"
+    )
 
 
 def number(value: Any, default: float = 0.0) -> float:
@@ -206,12 +301,12 @@ def number(value: Any, default: float = 0.0) -> float:
         return default
 
 
-def clamp(value: float, low: float, high: float) -> float:
+def clamp(value: float, low: float, high: float):
     return max(low, min(value, high))
 
 
 # =========================================================
-# HEALTH AND SYSTEM
+# HEALTH / SYSTEM
 # =========================================================
 
 @app.get("/")
@@ -231,6 +326,7 @@ async def health():
         "version": VERSION,
         "database_configured": bool(DATABASE_URL),
         "database_ready": database_ready,
+        "monitor_running": monitor_running,
     }
 
 
@@ -240,13 +336,29 @@ async def system_status():
         "project": "NEXUS AI",
         "api_version": VERSION,
         "backend": "online",
+
         "database_configured": bool(DATABASE_URL),
         "database_ready": database_ready,
+
         "paper_trading": database_ready,
+
         "paper_storage": (
             "neon_postgresql_persistent"
             if database_ready else "unavailable"
         ),
+
+        "paper_monitor": {
+            "enabled": database_ready,
+            "running": monitor_running,
+            "interval_seconds": MONITOR_INTERVAL_SECONDS,
+            "last_check": monitor_last_check,
+            "last_error": monitor_last_error,
+            "note": (
+                "Monitor runs while the Render service "
+                "instance is awake."
+            ),
+        },
+
         "live_trading": False,
         "autopilot": False,
         "api_key_configured": False,
@@ -261,16 +373,24 @@ async def system_status():
 
 @app.get("/api/v1/markets")
 async def markets():
+
     symbols, details = await asyncio.gather(
         get_json("/exchange/v1/markets"),
         get_json("/exchange/v1/markets_details"),
     )
 
-    active = set(symbols if isinstance(symbols, list) else [])
+    active = set(
+        symbols if isinstance(symbols, list) else []
+    )
+
     rows = []
 
     for item in details if isinstance(details, list) else []:
-        symbol = item.get("symbol") or item.get("coindcx_name")
+
+        symbol = (
+            item.get("symbol")
+            or item.get("coindcx_name")
+        )
 
         if symbol not in active:
             continue
@@ -283,36 +403,57 @@ async def markets():
             "status": item.get("status"),
         })
 
-    return {"count": len(rows), "markets": rows}
+    return {
+        "count": len(rows),
+        "markets": rows
+    }
 
 
 @app.get("/api/v1/ticker")
-async def ticker(limit: int = Query(100, ge=1, le=5000)):
+async def ticker(
+    limit: int = Query(100, ge=1, le=5000)
+):
+
     data = await get_json("/exchange/ticker")
 
     if not isinstance(data, list):
-        raise HTTPException(502, "Unexpected ticker response")
+        raise HTTPException(
+            502,
+            "Unexpected ticker response"
+        )
 
-    return {"count": min(limit, len(data)), "tickers": data[:limit]}
+    return {
+        "count": min(limit, len(data)),
+        "tickers": data[:limit]
+    }
 
 
 @app.get("/api/v1/overview")
-async def overview(limit: int = Query(10, ge=1, le=50)):
+async def overview(
+    limit: int = Query(10, ge=1, le=50)
+):
+
     data = await get_json("/exchange/ticker")
 
     if not isinstance(data, list):
-        raise HTTPException(502, "Unexpected ticker response")
+        raise HTTPException(
+            502,
+            "Unexpected ticker response"
+        )
 
     rows = []
 
     for row in data:
+
         if not row.get("market"):
             continue
 
         rows.append({
             "market": row.get("market"),
             "last_price": number(row.get("last_price")),
-            "change_24h": number(row.get("change_24_hour")),
+            "change_24h": number(
+                row.get("change_24_hour")
+            ),
             "volume_24h": number(row.get("volume")),
             "high_24h": number(row.get("high")),
             "low_24h": number(row.get("low")),
@@ -320,26 +461,40 @@ async def overview(limit: int = Query(10, ge=1, le=50)):
 
     return {
         "market_count": len(rows),
+
         "gainers": sorted(
-            rows, key=lambda x: x["change_24h"], reverse=True
+            rows,
+            key=lambda x: x["change_24h"],
+            reverse=True
         )[:limit],
+
         "losers": sorted(
-            rows, key=lambda x: x["change_24h"]
+            rows,
+            key=lambda x: x["change_24h"]
         )[:limit],
     }
 
 
 @app.get("/api/v1/signals")
-async def spot_signals(limit: int = Query(20, ge=1, le=100)):
+async def spot_signals(
+    limit: int = Query(20, ge=1, le=100)
+):
+
     data = await get_json("/exchange/ticker")
 
     if not isinstance(data, list):
-        raise HTTPException(502, "Unexpected ticker response")
+        raise HTTPException(
+            502,
+            "Unexpected ticker response"
+        )
 
     results = []
 
     for row in data:
-        market = str(row.get("market") or "").upper()
+
+        market = str(
+            row.get("market") or ""
+        ).upper()
 
         if not market.endswith("USDT"):
             continue
@@ -356,9 +511,11 @@ async def spot_signals(limit: int = Query(20, ge=1, le=100)):
         position = (price - low) / (high - low)
 
         score = clamp(
-            50 + clamp(change * 2.5, -30, 30)
+            50
+            + clamp(change * 2.5, -30, 30)
             + (position - 0.5) * 20,
-            0, 100
+            0,
+            100
         )
 
         signal = (
@@ -376,21 +533,31 @@ async def spot_signals(limit: int = Query(20, ge=1, le=100)):
             "signal": signal,
         })
 
-    results.sort(key=lambda x: x["score"], reverse=True)
+    results.sort(
+        key=lambda x: x["score"],
+        reverse=True
+    )
 
     return {
         "engine": "NEXUS AI Spot Signal Engine",
         "version": VERSION,
         "market_count_scanned": len(results),
+
         "watch_long": [
-            x for x in results if x["signal"] == "WATCH_LONG"
+            x for x in results
+            if x["signal"] == "WATCH_LONG"
         ][:limit],
+
         "watch_short": [
-            x for x in results if x["signal"] == "WATCH_SHORT"
+            x for x in results
+            if x["signal"] == "WATCH_SHORT"
         ][:limit],
+
         "neutral_count": sum(
-            x["signal"] == "NEUTRAL" for x in results
+            x["signal"] == "NEUTRAL"
+            for x in results
         ),
+
         "mode": "analysis_only",
     }
 
@@ -400,19 +567,26 @@ async def spot_signals(limit: int = Query(20, ge=1, le=100)):
 # =========================================================
 
 async def get_active_futures():
+
     data = await request_json(
         f"{BASE_URL}/exchange/v1/derivatives/futures/data/active_instruments",
-        params={"margin_currency_short_name[]": "USDT"},
+        params={
+            "margin_currency_short_name[]": "USDT"
+        },
     )
 
     if not isinstance(data, list):
-        raise HTTPException(502, "Unexpected Futures instruments response")
+        raise HTTPException(
+            502,
+            "Unexpected Futures instruments response"
+        )
 
     return data
 
 
 @app.get("/api/v1/futures/instruments")
 async def futures_instruments():
+
     instruments = await get_active_futures()
 
     return {
@@ -423,22 +597,32 @@ async def futures_instruments():
 
 
 async def get_futures_market_data():
+
     instruments, snapshot = await asyncio.gather(
         get_active_futures(),
-        get_public_json("/market_data/v3/current_prices/futures/rt"),
+        get_public_json(
+            "/market_data/v3/current_prices/futures/rt"
+        ),
     )
 
     if not isinstance(snapshot, dict):
-        raise HTTPException(502, "Unexpected Futures price response")
+        raise HTTPException(
+            502,
+            "Unexpected Futures price response"
+        )
 
     prices = snapshot.get("prices") or {}
 
     if not isinstance(prices, dict):
-        raise HTTPException(502, "Invalid Futures prices")
+        raise HTTPException(
+            502,
+            "Invalid Futures prices"
+        )
 
     rows = []
 
     for pair in instruments:
+
         item = prices.get(pair)
 
         if not isinstance(item, dict):
@@ -465,13 +649,16 @@ async def get_futures_market_data():
 
 
 @app.get("/api/v1/futures/overview")
-async def futures_overview(limit: int = Query(20, ge=1, le=500)):
+async def futures_overview(
+    limit: int = Query(20, ge=1, le=500)
+):
+
     data = await get_futures_market_data()
 
     rows = sorted(
         data["markets"],
         key=lambda x: x["volume_24h"],
-        reverse=True,
+        reverse=True
     )
 
     return {
@@ -482,7 +669,11 @@ async def futures_overview(limit: int = Query(20, ge=1, le=500)):
     }
 
 
-def analyse_futures_row(row: dict, median_volume: float):
+def analyse_futures_row(
+    row: dict,
+    median_volume: float
+):
+
     price = row["last_price"]
     mark = row["mark_price"]
     change = row["change_24h_percent"]
@@ -498,32 +689,54 @@ def analyse_futures_row(row: dict, median_volume: float):
             "data_quality": "INVALID",
         }
 
-    position = clamp((price - low) / (high - low), 0, 1)
+    position = clamp(
+        (price - low) / (high - low),
+        0,
+        1
+    )
 
     momentum = math.tanh(change / 5.0) * 25
     range_points = (position - 0.5) * 20
-    funding_points = clamp(-funding * 50000, -5, 5)
-
-    score = round(
-        clamp(50 + momentum + range_points + funding_points, 0, 100),
-        2,
+    funding_points = clamp(
+        -funding * 50000,
+        -5,
+        5
     )
 
-    volume_ratio = volume / median_volume if median_volume else None
+    score = round(
+        clamp(
+            50 + momentum + range_points + funding_points,
+            0,
+            100
+        ),
+        2
+    )
+
+    volume_ratio = (
+        volume / median_volume
+        if median_volume else None
+    )
 
     deviation = (
-        abs(mark - price) / price * 100 if mark > 0 else None
+        abs(mark - price) / price * 100
+        if mark > 0 else None
     )
 
     warnings = []
 
-    if volume_ratio is not None and volume_ratio < 0.25:
+    if (
+        volume_ratio is not None
+        and volume_ratio < 0.25
+    ):
         warnings.append("LOW_RELATIVE_VOLUME")
 
     if deviation is None:
         warnings.append("MISSING_MARK_PRICE")
+
     elif deviation > 2:
-        warnings.append("MARK_LAST_PRICE_DIVERGENCE")
+        warnings.append(
+            "MARK_LAST_PRICE_DIVERGENCE"
+        )
 
     signal = (
         "WATCH_LONG" if score >= 70
@@ -538,36 +751,57 @@ def analyse_futures_row(row: dict, median_volume: float):
         **row,
         "range_position": round(position, 5),
         "score": score,
+
         "volume_ratio_vs_median": (
-            round(volume_ratio, 3) if volume_ratio is not None else None
+            round(volume_ratio, 3)
+            if volume_ratio is not None else None
         ),
+
         "mark_deviation_percent": (
-            round(deviation, 4) if deviation is not None else None
+            round(deviation, 4)
+            if deviation is not None else None
         ),
+
         "signal": signal,
-        "data_quality": "REVIEW" if warnings else "OK",
+        "data_quality": (
+            "REVIEW" if warnings else "OK"
+        ),
         "warnings": warnings,
     }
 
 
 @app.get("/api/v1/futures/signals")
-async def futures_signals(limit: int = Query(20, ge=1, le=100)):
+async def futures_signals(
+    limit: int = Query(20, ge=1, le=100)
+):
+
     data = await get_futures_market_data()
 
     volumes = [
-        x["volume_24h"] for x in data["markets"]
+        x["volume_24h"]
+        for x in data["markets"]
         if x["volume_24h"] > 0
     ]
 
-    median_volume = statistics.median(volumes) if volumes else 0
+    median_volume = (
+        statistics.median(volumes)
+        if volumes else 0
+    )
 
     rows = [
         analyse_futures_row(x, median_volume)
         for x in data["markets"]
     ]
 
-    valid = [x for x in rows if x["data_quality"] == "OK"]
-    review = [x for x in rows if x["data_quality"] == "REVIEW"]
+    valid = [
+        x for x in rows
+        if x["data_quality"] == "OK"
+    ]
+
+    review = [
+        x for x in rows
+        if x["data_quality"] == "REVIEW"
+    ]
 
     return {
         "engine": "NEXUS AI Futures Signal Engine",
@@ -576,19 +810,32 @@ async def futures_signals(limit: int = Query(20, ge=1, le=100)):
         "market_count_scanned": len(rows),
         "valid_count": len(valid),
         "review_count": len(review),
-        "invalid_count": len(rows) - len(valid) - len(review),
-        "watch_long": sorted(
-            [x for x in valid if x["signal"] == "WATCH_LONG"],
-            key=lambda x: x["score"],
-            reverse=True,
-        )[:limit],
-        "watch_short": sorted(
-            [x for x in valid if x["signal"] == "WATCH_SHORT"],
-            key=lambda x: x["score"],
-        )[:limit],
-        "neutral_count": sum(
-            x["signal"] == "NEUTRAL" for x in valid
+        "invalid_count": (
+            len(rows) - len(valid) - len(review)
         ),
+
+        "watch_long": sorted(
+            [
+                x for x in valid
+                if x["signal"] == "WATCH_LONG"
+            ],
+            key=lambda x: x["score"],
+            reverse=True
+        )[:limit],
+
+        "watch_short": sorted(
+            [
+                x for x in valid
+                if x["signal"] == "WATCH_SHORT"
+            ],
+            key=lambda x: x["score"]
+        )[:limit],
+
+        "neutral_count": sum(
+            x["signal"] == "NEUTRAL"
+            for x in valid
+        ),
+
         "review_samples": review[:limit],
         "mode": "analysis_only",
     }
@@ -598,9 +845,16 @@ async def futures_signals(limit: int = Query(20, ge=1, le=100)):
 # STRATEGY: BTC / ETH MULTI-TIMEFRAME
 # =========================================================
 
-async def get_futures_candles(pair: str, count: int = 250):
+async def get_futures_candles(
+    pair: str,
+    count: int = 250
+):
+
     if pair not in TEST_PAIRS.values():
-        raise HTTPException(400, "Unsupported strategy pair")
+        raise HTTPException(
+            400,
+            "Unsupported strategy pair"
+        )
 
     now = int(time.time())
 
@@ -615,13 +869,20 @@ async def get_futures_candles(pair: str, count: int = 250):
         },
     )
 
-    if not isinstance(data, dict) or data.get("s") != "ok":
-        raise HTTPException(502, "Unexpected Futures candle response")
+    if (
+        not isinstance(data, dict)
+        or data.get("s") != "ok"
+    ):
+        raise HTTPException(
+            502,
+            "Unexpected Futures candle response"
+        )
 
     raw = data.get("data", [])
     unique = {}
 
     for item in raw if isinstance(raw, list) else []:
+
         candle = {
             "time": int(number(item.get("time"))),
             "open": number(item.get("open")),
@@ -640,9 +901,14 @@ async def get_futures_candles(pair: str, count: int = 250):
         ):
             unique[candle["time"]] = candle
 
-    candles = sorted(unique.values(), key=lambda x: x["time"])
+    candles = sorted(
+        unique.values(),
+        key=lambda x: x["time"]
+    )
 
-    current_bucket = int(time.time() // 300) * 300000
+    current_bucket = (
+        int(time.time() // 300) * 300000
+    )
 
     return [
         x for x in candles
@@ -651,50 +917,89 @@ async def get_futures_candles(pair: str, count: int = 250):
 
 
 def aggregate_15m(candles: list[dict]):
+
     groups = {}
 
     for candle in candles:
-        bucket = candle["time"] // 900000 * 900000
-        groups.setdefault(bucket, []).append(candle)
+
+        bucket = (
+            candle["time"] // 900000 * 900000
+        )
+
+        groups.setdefault(
+            bucket, []
+        ).append(candle)
 
     result = []
 
     for bucket, group in sorted(groups.items()):
-        group.sort(key=lambda x: x["time"])
 
-        expected = [bucket, bucket + 300000, bucket + 600000]
+        group.sort(
+            key=lambda x: x["time"]
+        )
 
-        if [x["time"] for x in group] != expected:
+        expected = [
+            bucket,
+            bucket + 300000,
+            bucket + 600000
+        ]
+
+        if [
+            x["time"] for x in group
+        ] != expected:
             continue
 
         result.append({
             "time": bucket,
             "open": group[0]["open"],
-            "high": max(x["high"] for x in group),
-            "low": min(x["low"] for x in group),
+            "high": max(
+                x["high"] for x in group
+            ),
+            "low": min(
+                x["low"] for x in group
+            ),
             "close": group[-1]["close"],
-            "volume": sum(x["volume"] for x in group),
+            "volume": sum(
+                x["volume"] for x in group
+            ),
         })
 
-    current = int(time.time() // 900) * 900000
+    current = (
+        int(time.time() // 900) * 900000
+    )
 
-    return [x for x in result if x["time"] < current]
+    return [
+        x for x in result
+        if x["time"] < current
+    ]
 
 
 def ema(values: list[float], period: int):
+
     if len(values) < period:
         return None
 
     multiplier = 2 / (period + 1)
-    result = sum(values[:period]) / period
+
+    result = sum(
+        values[:period]
+    ) / period
 
     for value in values[period:]:
-        result = value * multiplier + result * (1 - multiplier)
+
+        result = (
+            value * multiplier
+            + result * (1 - multiplier)
+        )
 
     return result
 
 
-def rsi(values: list[float], period: int = 14):
+def rsi(
+    values: list[float],
+    period: int = 14
+):
+
     if len(values) <= period:
         return None
 
@@ -703,56 +1008,107 @@ def rsi(values: list[float], period: int = 14):
         for i in range(1, len(values))
     ]
 
-    gains = [max(x, 0) for x in changes]
-    losses = [max(-x, 0) for x in changes]
+    gains = [
+        max(x, 0) for x in changes
+    ]
 
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
+    losses = [
+        max(-x, 0) for x in changes
+    ]
+
+    avg_gain = sum(
+        gains[:period]
+    ) / period
+
+    avg_loss = sum(
+        losses[:period]
+    ) / period
 
     for i in range(period, len(gains)):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+
+        avg_gain = (
+            avg_gain * (period - 1)
+            + gains[i]
+        ) / period
+
+        avg_loss = (
+            avg_loss * (period - 1)
+            + losses[i]
+        ) / period
 
     if avg_loss == 0:
         return 100.0
 
-    return 100 - 100 / (1 + avg_gain / avg_loss)
+    return 100 - 100 / (
+        1 + avg_gain / avg_loss
+    )
 
 
-def atr(candles: list[dict], period: int = 14):
+def atr(
+    candles: list[dict],
+    period: int = 14
+):
+
     if len(candles) <= period:
         return None
 
     ranges = []
 
     for i in range(1, len(candles)):
+
         current = candles[i]
         previous = candles[i - 1]
 
         ranges.append(max(
             current["high"] - current["low"],
-            abs(current["high"] - previous["close"]),
-            abs(current["low"] - previous["close"]),
+            abs(
+                current["high"]
+                - previous["close"]
+            ),
+            abs(
+                current["low"]
+                - previous["close"]
+            ),
         ))
 
-    result = sum(ranges[:period]) / period
+    result = sum(
+        ranges[:period]
+    ) / period
 
     for value in ranges[period:]:
-        result = (result * (period - 1) + value) / period
+
+        result = (
+            result * (period - 1)
+            + value
+        ) / period
 
     return result
 
 
 def analyse_timeframe(candles: list[dict]):
-    closes = [x["close"] for x in candles]
+
+    closes = [
+        x["close"] for x in candles
+    ]
 
     fast = ema(closes, 9)
     slow = ema(closes, 21)
     strength = rsi(closes)
     volatility = atr(candles)
 
-    if any(x is None for x in (fast, slow, strength, volatility)):
-        return {"ready": False, "candle_count": len(candles)}
+    if any(
+        x is None
+        for x in (
+            fast,
+            slow,
+            strength,
+            volatility
+        )
+    ):
+        return {
+            "ready": False,
+            "candle_count": len(candles)
+        }
 
     trend = (
         "BULLISH" if fast > slow
@@ -772,7 +1128,11 @@ def analyse_timeframe(candles: list[dict]):
     }
 
 
-def build_strategy(a5: dict, a15: dict):
+def build_strategy(
+    a5: dict,
+    a15: dict
+):
+
     result = {
         "signal": "NO_TRADE",
         "reason": "Waiting for timeframe confirmation.",
@@ -782,8 +1142,13 @@ def build_strategy(a5: dict, a15: dict):
         "planned_risk_reward": None,
     }
 
-    if not a5.get("ready") or not a15.get("ready"):
-        result["reason"] = "Insufficient candle history."
+    if (
+        not a5.get("ready")
+        or not a15.get("ready")
+    ):
+        result["reason"] = (
+            "Insufficient candle history."
+        )
         return result
 
     strength = a5["rsi_14"]
@@ -814,13 +1179,16 @@ def build_strategy(a5: dict, a15: dict):
     if signal == "WATCH_LONG":
         stop = entry - distance
         target = entry + distance * 2
+
     else:
         stop = entry + distance
         target = entry - distance * 2
 
     return {
         "signal": signal,
-        "reason": "15m trend and 5m EMA/RSI confirmation.",
+        "reason": (
+            "15m trend and 5m EMA/RSI confirmation."
+        ),
         "entry_reference": entry,
         "stop_loss_reference": stop,
         "take_profit_reference": target,
@@ -829,6 +1197,7 @@ def build_strategy(a5: dict, a15: dict):
 
 
 async def get_strategy(asset: str):
+
     pair = TEST_PAIRS[asset]
 
     candles5 = await get_futures_candles(pair)
@@ -848,7 +1217,13 @@ async def get_strategy(asset: str):
 
 
 @app.get("/api/v1/futures/strategy/test")
-async def strategy_test(asset: str = Query("BTC", pattern="^(BTC|ETH)$")):
+async def strategy_test(
+    asset: str = Query(
+        "BTC",
+        pattern="^(BTC|ETH)$"
+    )
+):
+
     return {
         "engine": "NEXUS AI Multi-Timeframe Strategy",
         "version": VERSION,
@@ -860,21 +1235,43 @@ async def strategy_test(asset: str = Query("BTC", pattern="^(BTC|ETH)$")):
 
 
 # =========================================================
-# PAPER TRADING
+# PAPER TRADING HELPERS
 # =========================================================
 
 class PaperOpenRequest(BaseModel):
-    asset: str = Field(default="BTC", pattern="^(BTC|ETH)$")
-    risk_percent: float = Field(default=0.25, gt=0, le=1.0)
-    leverage: int = Field(default=1, ge=1, le=3)
+
+    asset: str = Field(
+        default="BTC",
+        pattern="^(BTC|ETH)$"
+    )
+
+    risk_percent: float = Field(
+        default=0.25,
+        gt=0,
+        le=1.0
+    )
+
+    leverage: int = Field(
+        default=1,
+        ge=1,
+        le=3
+    )
 
 
 class PaperCloseRequest(BaseModel):
+
     trade_id: int = Field(gt=0)
 
 
-def paper_pnl(position: dict, price: float):
-    direction = 1 if position["side"] == "LONG" else -1
+def paper_pnl(
+    position: dict,
+    price: float
+):
+
+    direction = (
+        1 if position["side"] == "LONG"
+        else -1
+    )
 
     return (
         (price - position["entry_price"])
@@ -884,28 +1281,56 @@ def paper_pnl(position: dict, price: float):
 
 
 def account_summary(state: dict):
+
     positions = state["positions"].values()
 
-    used_margin = sum(p["margin"] for p in positions)
-    unrealized = sum(p.get("unrealized_pnl", 0) for p in positions)
+    used_margin = sum(
+        p["margin"] for p in positions
+    )
 
-    balance = state["starting_balance"] + state["realized_pnl"]
+    unrealized = sum(
+        p.get("unrealized_pnl", 0)
+        for p in positions
+    )
+
+    balance = (
+        state["starting_balance"]
+        + state["realized_pnl"]
+    )
+
     equity = balance + unrealized
 
     return {
         "currency": "USDT",
         "starting_balance": state["starting_balance"],
-        "realized_pnl": round(state["realized_pnl"], 6),
-        "unrealized_pnl": round(unrealized, 6),
+        "realized_pnl": round(
+            state["realized_pnl"], 6
+        ),
+        "unrealized_pnl": round(
+            unrealized, 6
+        ),
         "equity": round(equity, 6),
-        "available_balance": round(equity - used_margin, 6),
-        "used_margin": round(used_margin, 6),
-        "open_positions": len(state["positions"]),
-        "closed_trades": len(state["trades"]),
+        "available_balance": round(
+            equity - used_margin, 6
+        ),
+        "used_margin": round(
+            used_margin, 6
+        ),
+        "open_positions": len(
+            state["positions"]
+        ),
+        "closed_trades": len(
+            state["trades"]
+        ),
     }
 
 
+# =========================================================
+# POSITION REFRESH + AUTO SL/TP CLOSE
+# =========================================================
+
 async def refresh_positions():
+
     if not paper_state["positions"]:
         return
 
@@ -918,232 +1343,466 @@ async def refresh_positions():
     }
 
     async with paper_lock:
+
         changed = False
 
-        for trade_id, position in list(paper_state["positions"].items()):
-            price = prices.get(position["pair"])
+        for trade_id, position in list(
+            paper_state["positions"].items()
+        ):
+
+            price = prices.get(
+                position["pair"]
+            )
 
             if not price:
                 continue
 
             position["mark_price"] = price
 
-            gross = paper_pnl(position, price)
-            exit_fee = price * position["quantity"] * FEE_RATE
+            gross = paper_pnl(
+                position,
+                price
+            )
+
+            exit_fee = (
+                price
+                * position["quantity"]
+                * FEE_RATE
+            )
 
             position["unrealized_pnl"] = round(
-                gross - exit_fee - position["entry_fee"], 6
+                gross
+                - exit_fee
+                - position["entry_fee"],
+                6
             )
 
             if position["side"] == "LONG":
-                stop_hit = price <= position["stop_loss"]
-                target_hit = price >= position["take_profit"]
+
+                stop_hit = (
+                    price <= position["stop_loss"]
+                )
+
+                target_hit = (
+                    price >= position["take_profit"]
+                )
+
             else:
-                stop_hit = price >= position["stop_loss"]
-                target_hit = price <= position["take_profit"]
+
+                stop_hit = (
+                    price >= position["stop_loss"]
+                )
+
+                target_hit = (
+                    price <= position["take_profit"]
+                )
 
             if stop_hit or target_hit:
-                reason = "STOP_LOSS" if stop_hit else "TAKE_PROFIT"
 
-                pnl = gross - exit_fee - position["entry_fee"]
+                reason = (
+                    "STOP_LOSS"
+                    if stop_hit
+                    else "TAKE_PROFIT"
+                )
+
+                pnl = (
+                    gross
+                    - exit_fee
+                    - position["entry_fee"]
+                )
 
                 closed = {
                     **position,
                     "exit_price": price,
-                    "exit_fee": round(exit_fee, 6),
-                    "realized_pnl": round(pnl, 6),
+                    "exit_fee": round(
+                        exit_fee, 6
+                    ),
+                    "realized_pnl": round(
+                        pnl, 6
+                    ),
                     "status": "CLOSED",
                     "close_reason": reason,
                     "closed_at": int(time.time()),
                 }
 
                 paper_state["realized_pnl"] += pnl
-                paper_state["trades"].insert(0, closed)
+
+                paper_state["trades"].insert(
+                    0,
+                    closed
+                )
+
                 del paper_state["positions"][trade_id]
 
             changed = True
 
         if changed:
-            await asyncio.to_thread(save_state, paper_state)
 
+            await asyncio.to_thread(
+                save_state,
+                paper_state
+            )
+
+
+# =========================================================
+# PAPER STATUS
+# =========================================================
 
 @app.get("/api/v1/paper/status")
 async def paper_status():
+
     require_database()
+
     await refresh_positions()
 
     async with paper_lock:
+
         return {
             "engine": "NEXUS AI Paper Trading",
             "version": VERSION,
             "mode": "simulation_only",
             "storage": "neon_postgresql_persistent",
             "database_ready": database_ready,
+
+            "monitor": {
+                "running": monitor_running,
+                "interval_seconds": MONITOR_INTERVAL_SECONDS,
+                "last_check": monitor_last_check,
+                "last_error": monitor_last_error,
+            },
+
             "execution_enabled": False,
             "live_trading": False,
-            "account": account_summary(paper_state),
+
+            "account": account_summary(
+                paper_state
+            ),
+
             "risk_rules": {
                 "max_risk_per_trade_percent": MAX_RISK_PERCENT,
                 "max_leverage": MAX_LEVERAGE,
                 "allowed_assets": ["BTC", "ETH"],
             },
+
             "notice": (
                 "Simulated trades only. Fees estimated. "
                 "Slippage and funding are not modelled. "
-                "SL/TP checks run when paper endpoints are called."
+                "Background SL/TP checks run every 10 seconds "
+                "while the Render service is awake. "
+                "Free instances may sleep."
             ),
         }
 
 
 @app.get("/api/v1/paper/positions")
 async def paper_positions():
+
     require_database()
+
     await refresh_positions()
 
     async with paper_lock:
+
         return {
-            "positions": list(paper_state["positions"].values()),
-            "account": account_summary(paper_state),
+            "positions": list(
+                paper_state["positions"].values()
+            ),
+            "account": account_summary(
+                paper_state
+            ),
         }
 
 
 @app.get("/api/v1/paper/trades")
-async def paper_trades(limit: int = Query(50, ge=1, le=200)):
+async def paper_trades(
+    limit: int = Query(50, ge=1, le=200)
+):
+
     require_database()
 
     async with paper_lock:
+
         return {
             "trades": paper_state["trades"][:limit],
-            "account": account_summary(paper_state),
+            "account": account_summary(
+                paper_state
+            ),
         }
 
 
+# =========================================================
+# OPEN PAPER POSITION
+# =========================================================
+
 @app.post("/api/v1/paper/open")
-async def paper_open(request: PaperOpenRequest):
+async def paper_open(
+    request: PaperOpenRequest
+):
+
     require_database()
 
-    strategy = await get_strategy(request.asset)
+    strategy = await get_strategy(
+        request.asset
+    )
+
     signal = strategy["signal"]
 
-    if signal not in ("WATCH_LONG", "WATCH_SHORT"):
+    if signal not in (
+        "WATCH_LONG",
+        "WATCH_SHORT"
+    ):
+
         raise HTTPException(
             409,
             detail={
-                "message": "No confirmed setup. Position not opened.",
+                "message": (
+                    "No confirmed setup. "
+                    "Position not opened."
+                ),
                 "signal": signal,
                 "reason": strategy["reason"],
             },
         )
 
-    entry = number(strategy["entry_reference"])
-    stop = number(strategy["stop_loss_reference"])
-    target = number(strategy["take_profit_reference"])
+    entry = number(
+        strategy["entry_reference"]
+    )
+
+    stop = number(
+        strategy["stop_loss_reference"]
+    )
+
+    target = number(
+        strategy["take_profit_reference"]
+    )
 
     distance = abs(entry - stop)
 
-    if entry <= 0 or distance <= 0 or target <= 0:
-        raise HTTPException(422, "Invalid strategy prices")
+    if (
+        entry <= 0
+        or distance <= 0
+        or target <= 0
+    ):
+        raise HTTPException(
+            422,
+            "Invalid strategy prices"
+        )
 
     async with paper_lock:
+
         if any(
             p["asset"] == request.asset
             for p in paper_state["positions"].values()
         ):
+
             raise HTTPException(
                 409,
                 "A position for this asset is already open."
             )
 
-        account = account_summary(paper_state)
+        account = account_summary(
+            paper_state
+        )
 
-        risk_amount = account["equity"] * request.risk_percent / 100
-        quantity = round(risk_amount / distance, 8)
+        risk_amount = (
+            account["equity"]
+            * request.risk_percent
+            / 100
+        )
+
+        quantity = round(
+            risk_amount / distance,
+            8
+        )
 
         if quantity <= 0:
-            raise HTTPException(422, "Position quantity too small")
+            raise HTTPException(
+                422,
+                "Position quantity too small"
+            )
 
         notional = quantity * entry
-        margin = notional / request.leverage
+
+        margin = (
+            notional / request.leverage
+        )
+
         entry_fee = notional * FEE_RATE
 
-        if margin + entry_fee > account["available_balance"]:
-            raise HTTPException(409, "Insufficient virtual balance")
+        if (
+            margin + entry_fee
+            > account["available_balance"]
+        ):
+
+            raise HTTPException(
+                409,
+                "Insufficient virtual balance"
+            )
 
         trade_id = paper_state["next_id"]
+
         paper_state["next_id"] += 1
 
         position = {
             "trade_id": trade_id,
             "asset": request.asset,
             "pair": TEST_PAIRS[request.asset],
-            "side": "LONG" if signal == "WATCH_LONG" else "SHORT",
+
+            "side": (
+                "LONG"
+                if signal == "WATCH_LONG"
+                else "SHORT"
+            ),
+
             "signal": signal,
+
             "entry_price": entry,
             "mark_price": entry,
+
             "stop_loss": stop,
             "take_profit": target,
+
             "quantity": quantity,
             "notional": round(notional, 6),
+
             "leverage": request.leverage,
             "margin": round(margin, 6),
-            "risk_amount": round(risk_amount, 6),
-            "entry_fee": round(entry_fee, 6),
-            "unrealized_pnl": -round(entry_fee, 6),
+
+            "risk_amount": round(
+                risk_amount, 6
+            ),
+
+            "entry_fee": round(
+                entry_fee, 6
+            ),
+
+            "unrealized_pnl": -round(
+                entry_fee, 6
+            ),
+
             "status": "OPEN",
             "opened_at": int(time.time()),
+
             "strategy_reason": strategy["reason"],
         }
 
-        paper_state["positions"][str(trade_id)] = position
+        paper_state["positions"][
+            str(trade_id)
+        ] = position
 
-        await asyncio.to_thread(save_state, paper_state)
+        await asyncio.to_thread(
+            save_state,
+            paper_state
+        )
 
         return {
-            "message": "Paper position saved to Neon. No exchange order sent.",
+            "message": (
+                "Paper position saved to Neon. "
+                "No exchange order sent."
+            ),
+
             "position": position,
-            "account": account_summary(paper_state),
+
+            "account": account_summary(
+                paper_state
+            ),
+
             "execution_enabled": False,
             "live_trading": False,
         }
 
 
+# =========================================================
+# MANUAL PAPER CLOSE
+# =========================================================
+
 @app.post("/api/v1/paper/close")
-async def paper_close(request: PaperCloseRequest):
+async def paper_close(
+    request: PaperCloseRequest
+):
+
     require_database()
+
     await refresh_positions()
 
     async with paper_lock:
+
         key = str(request.trade_id)
-        position = paper_state["positions"].get(key)
+
+        position = paper_state["positions"].get(
+            key
+        )
 
         if not position:
-            raise HTTPException(404, "Open paper trade not found")
+
+            raise HTTPException(
+                404,
+                "Open paper trade not found"
+            )
 
         price = position["mark_price"]
-        gross = paper_pnl(position, price)
-        exit_fee = price * position["quantity"] * FEE_RATE
-        pnl = gross - exit_fee - position["entry_fee"]
+
+        gross = paper_pnl(
+            position,
+            price
+        )
+
+        exit_fee = (
+            price
+            * position["quantity"]
+            * FEE_RATE
+        )
+
+        pnl = (
+            gross
+            - exit_fee
+            - position["entry_fee"]
+        )
 
         closed = {
             **position,
+
             "exit_price": price,
-            "exit_fee": round(exit_fee, 6),
-            "realized_pnl": round(pnl, 6),
+
+            "exit_fee": round(
+                exit_fee, 6
+            ),
+
+            "realized_pnl": round(
+                pnl, 6
+            ),
+
             "status": "CLOSED",
             "close_reason": "MANUAL",
             "closed_at": int(time.time()),
         }
 
         paper_state["realized_pnl"] += pnl
-        paper_state["trades"].insert(0, closed)
+
+        paper_state["trades"].insert(
+            0,
+            closed
+        )
+
         del paper_state["positions"][key]
 
-        await asyncio.to_thread(save_state, paper_state)
+        await asyncio.to_thread(
+            save_state,
+            paper_state
+        )
 
         return {
-            "message": "Paper position closed and saved. No exchange order sent.",
+            "message": (
+                "Paper position closed and saved. "
+                "No exchange order sent."
+            ),
+
             "trade": closed,
-            "account": account_summary(paper_state),
+
+            "account": account_summary(
+                paper_state
+            ),
+
             "execution_enabled": False,
             "live_trading": False,
         }
