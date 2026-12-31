@@ -334,7 +334,13 @@ def test_close_first_then_clear(m):
     _setup_open_trade(m, 424245)
     m.set_setting("reconciliation_block", {"active": True, "reason": "orderA"})
     import threading
-    barrier = threading.Barrier(2); out = {}
+    barrier = threading.Barrier(2); out = {}; order = []
+    orig_lock = m.try_reconciliation_lock
+    def recording_lock(conn):
+        ok = orig_lock(conn)
+        if ok: order.append(threading.current_thread().name)
+        return ok
+    m.try_reconciliation_lock = recording_lock
     def do_close():
         barrier.wait(timeout=10)
         m.sync_closed_position({"trade_id": 424245, "asset": "BTC", "exit_price": 101,
@@ -345,10 +351,13 @@ def test_close_first_then_clear(m):
         c = TestClient(m.app, raise_server_exceptions=False)
         out["r"] = c.post("/admin/reconciliation/clear",
                           headers={"x-admin-token": "test-token"}).status_code
-    t1, t2 = threading.Thread(target=do_close), threading.Thread(target=do_clear)
+    t1 = threading.Thread(target=do_close, name="close")
+    t2 = threading.Thread(target=do_clear, name="clear")
     t1.start(); t2.start(); t1.join(30); t2.join(30)
+    m.try_reconciliation_lock = orig_lock
     assert not t1.is_alive() and not t2.is_alive()
     assert out["r"] in (200, 409)
+    assert len(order) >= 1
     _assert_closed_once(m, 424245)
 
 def test_clear_first_then_close(m):
