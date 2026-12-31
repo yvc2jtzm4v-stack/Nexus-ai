@@ -333,22 +333,42 @@ def test_close_first_then_clear(m):
     from fastapi.testclient import TestClient
     _setup_open_trade(m, 424245)
     m.set_setting("reconciliation_block", {"active": True, "reason": "orderA"})
-    m.sync_closed_position({"trade_id": 424245, "asset": "BTC", "exit_price": 101,
-        "exit_fee": 0.1, "realized_pnl": 0.8, "close_reason": "TP",
-        "closed_at": int(time.time())})
-    c = TestClient(m.app, raise_server_exceptions=False)
-    r = c.post("/admin/reconciliation/clear", headers={"x-admin-token": "test-token"})
-    assert r.status_code in (200, 409)
+    import threading
+    barrier = threading.Barrier(2); out = {}
+    def do_close():
+        barrier.wait(timeout=10)
+        m.sync_closed_position({"trade_id": 424245, "asset": "BTC", "exit_price": 101,
+            "exit_fee": 0.1, "realized_pnl": 0.8, "close_reason": "TP",
+            "closed_at": int(time.time())})
+    def do_clear():
+        barrier.wait(timeout=10)
+        c = TestClient(m.app, raise_server_exceptions=False)
+        out["r"] = c.post("/admin/reconciliation/clear",
+                          headers={"x-admin-token": "test-token"}).status_code
+    t1, t2 = threading.Thread(target=do_close), threading.Thread(target=do_clear)
+    t1.start(); t2.start(); t1.join(30); t2.join(30)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert out["r"] in (200, 409)
     _assert_closed_once(m, 424245)
 
 def test_clear_first_then_close(m):
     from fastapi.testclient import TestClient
     _setup_open_trade(m, 424246)
     m.set_setting("reconciliation_block", {"active": True, "reason": "orderB"})
-    c = TestClient(m.app, raise_server_exceptions=False)
-    r = c.post("/admin/reconciliation/clear", headers={"x-admin-token": "test-token"})
-    assert r.status_code in (200, 409)
-    m.sync_closed_position({"trade_id": 424246, "asset": "BTC", "exit_price": 101,
-        "exit_fee": 0.1, "realized_pnl": 0.8, "close_reason": "TP",
-        "closed_at": int(time.time())})
+    import threading
+    barrier = threading.Barrier(2); out = {}
+    def do_clear():
+        barrier.wait(timeout=10)
+        c = TestClient(m.app, raise_server_exceptions=False)
+        out["r"] = c.post("/admin/reconciliation/clear",
+                          headers={"x-admin-token": "test-token"}).status_code
+    def do_close():
+        barrier.wait(timeout=10)
+        m.sync_closed_position({"trade_id": 424246, "asset": "BTC", "exit_price": 101,
+            "exit_fee": 0.1, "realized_pnl": 0.8, "close_reason": "TP",
+            "closed_at": int(time.time())})
+    t1, t2 = threading.Thread(target=do_clear), threading.Thread(target=do_close)
+    t1.start(); t2.start(); t1.join(30); t2.join(30)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert out["r"] in (200, 409)
     _assert_closed_once(m, 424246)
