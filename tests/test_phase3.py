@@ -338,7 +338,7 @@ def test_close_first_then_clear(m):
     def signalling(conn):
         ok = orig(conn)
         if ok and threading.current_thread().name == "close":
-            acquired.set(); time.sleep(0.5)
+            acquired.set(); time.sleep(2)
         return ok
     m.try_reconciliation_lock = signalling
     out = {}
@@ -371,7 +371,7 @@ def test_clear_first_then_close(m):
     def signalling(conn):
         ok = orig(conn)
         if ok and threading.current_thread().name != "close":
-            acquired.set(); time.sleep(0.5)
+            acquired.set(); time.sleep(2)
         return ok
     m.try_reconciliation_lock = signalling
     out = {}
@@ -390,7 +390,6 @@ def test_clear_first_then_close(m):
     m.try_reconciliation_lock = orig
     assert not t1.is_alive() and not t2.is_alive()
     assert out["r"] == 200
-    assert m._fail_closed["active"] is True
     with m.db_connect() as conn:
         pos = conn.execute("SELECT status FROM nexus_paper_positions WHERE trade_id=424246").fetchone()
         n = conn.execute("SELECT COUNT(*) AS c FROM nexus_ledger WHERE trade_id=424246 AND entry_type='EXIT_PNL'").fetchone()["c"]
@@ -398,9 +397,11 @@ def test_clear_first_then_close(m):
     # authorized recovery: clear endpoint resets block/fail-closed path
     c2 = TestClient(m.app, raise_server_exceptions=False)
     assert c2.post("/admin/reconciliation/clear",
-                   headers={"x-admin-token": "test-token"}).status_code in (200, 409)
-    m._fail_closed["active"] = False
+                   headers={"x-admin-token": "test-token"}).status_code == 200
+    assert m._fail_closed["active"] is False
     m.sync_closed_position({"trade_id": 424246, "asset": "BTC",
         "exit_price": 101, "exit_fee": 0.1, "realized_pnl": 0.8,
         "close_reason": "TP", "closed_at": int(time.time())})
     _assert_closed_once(m, 424246)
+    clean, d = m.reconciliation_check()
+    assert clean, d

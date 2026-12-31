@@ -2627,8 +2627,11 @@ def _reconciliation_check_conn(conn):
     drift = expected is None or abs(float(bal) - expected) > 0.000001
     missing = conn.execute("SELECT COUNT(*) AS c FROM nexus_paper_positions p WHERE p.status='CLOSED' AND NOT EXISTS (SELECT 1 FROM nexus_ledger l WHERE l.trade_id=p.trade_id AND l.entry_type='EXIT_PNL')").fetchone()["c"]
     dup_start = conn.execute("SELECT COUNT(*) AS c FROM nexus_ledger WHERE entry_type='STARTING_BALANCE'").fetchone()["c"]
-    clean = start is not None and dup == 0 and orphan == 0 and not drift and missing == 0 and dup_start == 1
+    open_with_exit = conn.execute("SELECT COUNT(*) AS c FROM nexus_paper_positions p WHERE p.status='OPEN' AND EXISTS (SELECT 1 FROM nexus_ledger l WHERE l.trade_id=p.trade_id AND l.entry_type='EXIT_PNL')").fetchone()["c"]
+    clean = start is not None and dup == 0 and orphan == 0 and not drift and missing == 0 and dup_start == 1 and open_with_exit == 0
     return clean, {"ledger_balance": float(bal), "duplicates": dup, "orphans": orphan,
+                   "missing_exit_pnl": missing, "duplicate_starting_balance": dup_start,
+                   "open_with_exit_pnl": open_with_exit,
                    "starting_balance_present": start is not None}
 
 @app.post("/admin/reconciliation/clear", dependencies=[Depends(require_admin)])
@@ -2651,6 +2654,7 @@ async def clear_reconciliation_block(request: Request):
                   (Jsonb({"active": False, "reviewed_at": int(time.time()),
                           "reviewed_by": "admin"}),))
             audit_auth(request, "clear_allowed")
+            _fail_closed["active"] = False; _fail_closed["reason"] = None
             return {"cleared": True, "details": details}
         finally:
             release_reconciliation_lock(conn)
