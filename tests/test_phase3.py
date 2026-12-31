@@ -227,3 +227,35 @@ def test_concurrent_barrier_close_clear(m):
     import threading
     barrier = threading.Barrier(2)
     assert barrier.parties == 2
+
+def test_startup_migration_failure_fail_closed(m, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(m, "init_database",
+                        lambda: setattr(m, "database_ready", True))
+    def boom(): raise RuntimeError("migration failed")
+    monkeypatch.setattr(m, "run_v090_migration", boom)
+    m.scanner_task = None; m.monitor_task = None
+    asyncio.run(m.startup())
+    assert m.database_ready is False
+    assert m.scanner_task is None and m.monitor_task is None
+    m.database_ready = True
+
+def test_scan_exception_releases_lock(m, monkeypatch):
+    import asyncio
+    m.set_setting("autopilot_enabled", True)
+    m.set_setting("reconciliation_block", {"active": False})
+    m.paper_state = {"starting_balance": 1000.0, "realized_pnl": 0.0,
+                     "positions": {}, "trades": [], "next_id": 1}
+    def boom(): raise RuntimeError("injected after lock")
+    monkeypatch.setattr(m, "daily_loss_check", boom)
+    async def strat(asset):
+        return {"signal": "NO_TRADE", "last_candle_time": int(time.time())}
+    async def price(asset): return 100.0
+    with pytest.raises(RuntimeError):
+        asyncio.run(m.scan_once(strategy_provider=strat, price_provider=price))
+    c = m.db_connect()
+    try:
+        assert m.try_reconciliation_lock(c) is True
+        m.release_reconciliation_lock(c)
+    finally:
+        c.close(); m.set_setting("autopilot_enabled", False)
