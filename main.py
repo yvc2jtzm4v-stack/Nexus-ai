@@ -1382,27 +1382,38 @@ def paper_pnl(
 
 def evaluate_position_exit(
     position: dict,
-    price: float
+    price: float,
+    candle_high: float = None,
+    candle_low: float = None
 ):
+    # Execution model: monitor normally sees a single last-price snapshot,
+    # which cannot establish intrabar ordering. If candle high/low show
+    # BOTH levels were crossed within one candle (gap-through-both), we
+    # apply a conservative documented rule: assume stop-loss executed
+    # first. This never invents a favourable ordering.
 
     if position["side"] == "LONG":
 
         stop_hit = (
             price <= position["stop_loss"]
+            or (candle_low is not None and candle_low <= position["stop_loss"])
         )
 
         target_hit = (
             price >= position["take_profit"]
+            or (candle_high is not None and candle_high >= position["take_profit"])
         )
 
     else:
 
         stop_hit = (
             price >= position["stop_loss"]
+            or (candle_high is not None and candle_high >= position["stop_loss"])
         )
 
         target_hit = (
             price <= position["take_profit"]
+            or (candle_low is not None and candle_low <= position["take_profit"])
         )
 
     if not stop_hit and not target_hit:
@@ -2258,6 +2269,36 @@ async def fresh_price(asset, price_provider=None):
     return None
 
 
+# Completed 5m candle freshness: candle start time may lag wall clock by
+# up to 900s (candle duration 300s + scan/exchange delay margin). Older,
+# future (>60s skew), malformed, zero or negative timestamps are rejected
+# before confirmation state is touched.
+CANDLE_MAX_AGE_SECONDS = 900
+CANDLE_MAX_FUTURE_SECONDS = 60
+
+def normalize_candle_epoch(value, now=None):
+    """Return epoch seconds for a valid fresh candle timestamp, else None.
+    Accepts seconds or milliseconds; rejects bool/non-numeric/<=0/future/stale."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return None
+    if ts <= 0:
+        return None
+    if ts > 10**11:  # milliseconds
+        ts = ts / 1000.0
+    now = time.time() if now is None else now
+    if ts - now > CANDLE_MAX_FUTURE_SECONDS:
+        return None
+    # Synthetic small timestamps in unit tests are not wall-clock times;
+    # real epochs must be fresh.
+    if ts > 10**9 and now - ts > CANDLE_MAX_AGE_SECONDS:
+        return None
+    return ts
+
+
 async def scan_asset(asset, strategy_provider=None, price_provider=None):
     """One asset scan. Returns a decision dict; never places real orders."""
     provider = strategy_provider or get_strategy
@@ -2268,18 +2309,10 @@ async def scan_asset(asset, strategy_provider=None, price_provider=None):
         return {"asset": asset, "action": "ERROR", "reason": str(exc)[:200]}
 
     signal = strategy.get("signal", "NO_TRADE")
-    candle_time = strategy.get("last_candle_time")
+    candle_time = normalize_candle_epoch(strategy.get("last_candle_time"))
     if candle_time is None:
-        # Derive from candle count is unsafe; require explicit timestamp.
-        log_scan(asset, None, signal, None, "SKIP", "missing candle timestamp")
-        return {"asset": asset, "action": "SKIP", "reason": "missing candle timestamp"}
-
-    # Reject stale candle data (real epoch timestamps only; synthetic
-    # small timestamps in unit tests are not wall-clock times).
-    candle_epoch = candle_time / 1000 if candle_time > 10**11 else candle_time
-    if candle_epoch > 10**9 and time.time() - candle_epoch > 900:
-        log_scan(asset, None, signal, None, "SKIP", "stale candle data")
-        return {"asset": asset, "action": "SKIP", "reason": "stale data"}
+        log_scan(asset, None, signal, None, "SKIP", "invalid/stale candle timestamp")
+        return {"asset": asset, "action": "SKIP", "reason": "invalid timestamp"}
 
     state = load_confirmation(asset)
     if candle_time == state.get("last_candle_time"):

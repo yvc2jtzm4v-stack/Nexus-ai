@@ -26,6 +26,15 @@ def m(tmp_path_factory):
     yield main
     server.cleanup()
 
+@pytest.fixture(autouse=True)
+def reset_state(m):
+    m.paper_state = {"starting_balance": 1000.0, "realized_pnl": 0.0,
+                     "positions": {}, "trades": [], "next_id": 1}
+    for a in ("BTC", "ETH"):
+        m.reset_confirmation(a, 0)
+    m.set_setting("autopilot_enabled", True)
+    yield
+
 def run(c): return asyncio.new_event_loop().run_until_complete(c)
 
 def strat(candle, signal="WATCH_LONG"):
@@ -41,7 +50,7 @@ async def price_none(asset): return None
 def test_stale_candle_rejected(m):
     old = int(time.time()) - 3600
     r = run(m.scan_asset("BTC", strat(old), price100))
-    assert r["reason"] == "stale data"
+    assert r["reason"] == "invalid timestamp"
     assert m.paper_state["positions"] == {}
 
 def test_missing_price_rejected(m):
@@ -51,9 +60,6 @@ def test_missing_price_rejected(m):
     assert m.paper_state["positions"] == {}
 
 def test_eth_independence(m):
-    # BTC entry (confirmation already at 2 from missing-price test flow:
-    # reset first for determinism)
-    m.reset_confirmation("BTC", 0)
     run(m.scan_asset("BTC", strat(5600), price100))
     r = run(m.scan_asset("BTC", strat(5900), price100))
     assert r["action"] == "OPENED"
@@ -69,10 +75,13 @@ def pos(side="LONG"):
             "take_profit": 102.0, "entry_fee": 0.125, "status": "OPEN"}
 
 def test_sl_tp_collision_sl_first(m):
-    # Wide candle crossing both: evaluator sees price at/beyond both via
-    # inverted levels fixture -> SL precedence in code path.
-    p = pos(); p["stop_loss"] = 103.0; p["take_profit"] = 102.0
-    closed = m.evaluate_position_exit(p, 102.5)
+    # Valid LONG levels; candle high/low crossed BOTH in one candle.
+    # Conservative documented rule: SL first.
+    closed = m.evaluate_position_exit(pos(), 100.5, candle_high=103.0, candle_low=98.0)
+    assert closed["close_reason"] == "STOP_LOSS"
+    # Valid SHORT levels, both crossed: SL first.
+    p = pos("SHORT"); p["stop_loss"] = 101.0; p["take_profit"] = 98.0
+    closed = m.evaluate_position_exit(p, 99.5, candle_high=102.0, candle_low=97.0)
     assert closed["close_reason"] == "STOP_LOSS"
 
 def test_deterministic_sl_and_tp(m):
@@ -111,3 +120,24 @@ def test_signals_alias_consistency(m, monkeypatch):
     a = c.get("/signals"); b = c.get("/api/v1/signals")
     assert a.status_code == b.status_code == 200
     assert a.json() == b.json()
+
+
+def test_candle_timestamp_boundaries(m):
+    now = 1_800_000_000
+    assert m.normalize_candle_epoch(now - 300, now=now) == now - 300
+    assert m.normalize_candle_epoch(now - 900, now=now) == now - 900
+    assert m.normalize_candle_epoch(now - 901, now=now) is None
+    assert m.normalize_candle_epoch(now + 3600, now=now) is None
+    assert m.normalize_candle_epoch((now - 300) * 1000, now=now) == now - 300
+    assert m.normalize_candle_epoch(None, now=now) is None
+    assert m.normalize_candle_epoch("bad", now=now) is None
+    assert m.normalize_candle_epoch(0, now=now) is None
+    assert m.normalize_candle_epoch(-5, now=now) is None
+    assert m.normalize_candle_epoch(True, now=now) is None
+
+def test_invalid_timestamp_no_confirmation(m):
+    for bad in (None, "bad", 0, -1, int(time.time()) + 3600):
+        r = run(m.scan_asset("BTC", strat(bad), price100))
+        assert r["reason"] == "invalid timestamp"
+    assert m.load_confirmation("BTC")["confirmations"] == 0
+    assert m.paper_state["positions"] == {}
