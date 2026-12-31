@@ -2257,54 +2257,53 @@ def reset_confirmation(asset, candle_time=None):
 
 
 def sync_closed_position(closed):
-    """Mirror a closed paper position into v0.9 tables + ledger (once)."""
+    """Close writer. Lock order: advisory lock -> position row -> ledger."""
     if not database_ready:
         return
     try:
         with db_connect() as conn:
-            with conn.transaction():
-                upd = conn.execute(
-                    "UPDATE nexus_paper_positions SET status='CLOSED', "
-                    "exit_price=%s, exit_fee=%s, realized_pnl=%s, "
-                    "close_reason=%s, closed_at=to_timestamp(%s) "
-                    "WHERE trade_id=%s AND status='OPEN'",
-                    (closed["exit_price"], closed["exit_fee"],
-                     closed["realized_pnl"], closed["close_reason"],
-                     closed["closed_at"], closed["trade_id"]))
-                balance = conn.execute(
-                    "SELECT COALESCE(SUM(amount),0) AS b FROM nexus_ledger"
-                ).fetchone()["b"]
-                cur = conn.execute(
-                    "INSERT INTO nexus_ledger (trade_id, entry_type, "
-                    "amount, balance_after, note) VALUES (%s,'EXIT_PNL',%s,%s,%s) "
-                    "ON CONFLICT (trade_id) WHERE entry_type='EXIT_PNL' DO NOTHING",
-                    (closed["trade_id"], closed["realized_pnl"],
-                     float(balance) + float(closed["realized_pnl"]),
-                     "Paper close, net of fees: " + str(closed["close_reason"])))
-                if cur.rowcount == 0 and upd.rowcount == 1:
-                    raise RuntimeError("INTEGRITY_MISMATCH: EXIT_PNL exists")
-                # upd 0 + existing EXIT_PNL = idempotent retry, no-op
+            if not try_reconciliation_lock(conn):
+                set_fail_closed("close lock unavailable"); return
+            try:
+                try:
+                    with conn.transaction():
+                        upd = conn.execute(
+                            "UPDATE nexus_paper_positions SET status='CLOSED', "
+                            "exit_price=%s, exit_fee=%s, realized_pnl=%s, "
+                            "close_reason=%s, closed_at=to_timestamp(%s) "
+                            "WHERE trade_id=%s AND status='OPEN'",
+                            (closed["exit_price"], closed["exit_fee"],
+                             closed["realized_pnl"], closed["close_reason"],
+                             closed["closed_at"], closed["trade_id"]))
+                        balance = conn.execute(
+                            "SELECT COALESCE(SUM(amount),0) AS b FROM nexus_ledger"
+                        ).fetchone()["b"]
+                        cur = conn.execute(
+                            "INSERT INTO nexus_ledger (trade_id, entry_type, "
+                            "amount, balance_after, note) VALUES (%s,'EXIT_PNL',%s,%s,%s) "
+                            "ON CONFLICT (trade_id) WHERE entry_type='EXIT_PNL' DO NOTHING",
+                            (closed["trade_id"], closed["realized_pnl"],
+                             float(balance) + float(closed["realized_pnl"]),
+                             "Paper close, net of fees: " + str(closed["close_reason"])))
+                        if cur.rowcount == 0 and upd.rowcount == 1:
+                            raise RuntimeError("INTEGRITY_MISMATCH: EXIT_PNL exists")
+                except RuntimeError as exc:
+                    if "INTEGRITY_MISMATCH" not in str(exc): raise
+                    set_fail_closed("integrity mismatch on close")
+                    # Same session lock still held; separate transaction.
+                    with conn.transaction():
+                        conn.execute(
+                          "INSERT INTO nexus_settings (key,value,updated_at) "
+                          "VALUES ('reconciliation_block',%s,NOW()) "
+                          "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=NOW()",
+                          (Jsonb({"active": True, "reason": "integrity mismatch",
+                                  "detected_at": int(time.time())}),))
+                    return
+            finally:
+                release_reconciliation_lock(conn)
         reset_confirmation(closed["asset"])
     except Exception as exc:
         print("NEXUS SYNC CLOSE ERROR:", str(exc)[:300])
-        if "INTEGRITY_MISMATCH" in str(exc):
-            set_fail_closed("integrity mismatch on close")
-            try:
-                with db_connect() as conn:
-                    if try_reconciliation_lock(conn):
-                        try:
-                            with conn.transaction():
-                                conn.execute(
-                                  "INSERT INTO nexus_settings (key,value,updated_at) "
-                                  "VALUES ('reconciliation_block',%s,NOW()) "
-                                  "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=NOW()",
-                                  (Jsonb({"active": True, "reason": "integrity mismatch",
-                                          "detected_at": int(time.time())}),))
-                        finally:
-                            release_reconciliation_lock(conn)
-            except Exception:
-                pass  # fail-closed flag remains set
-
 
 def daily_loss_check():
     """Returns True if trading may continue; trips kill switch at 3% IST loss."""
@@ -2524,16 +2523,20 @@ async def scan_once(strategy_provider=None, price_provider=None):
     block = get_setting("reconciliation_block", {}) or {}
     if isinstance(block, dict) and block.get("active"):
         return {"action": "SKIP", "reason": "reconciliation block active"}
-    # Prefetch market data BEFORE holding DB lock (no network under lock).
-    prefetched = {}
-    if strategy_provider is None and price_provider is None:
-        for asset in ("BTC", "ETH"):
-            try: prefetched[asset] = await get_strategy(asset)
-            except Exception: prefetched[asset] = None
-        async def _cached(asset, _p=prefetched):
-            if _p.get(asset) is None: raise RuntimeError("strategy unavailable")
-            return _p[asset]
-        strategy_provider = _cached
+    # Prefetch ALL market data (strategy + price, default AND injected
+    # providers) BEFORE holding DB lock: no network/provider call under lock.
+    _strat, _price = {}, {}
+    for asset in ("BTC", "ETH"):
+        try: _strat[asset] = await (strategy_provider(asset) if strategy_provider else get_strategy(asset))
+        except Exception: _strat[asset] = None
+        try: _price[asset] = await fresh_price(asset, price_provider)
+        except Exception: _price[asset] = None
+    async def _cached_strat(asset, _p=_strat):
+        if _p.get(asset) is None: raise RuntimeError("strategy unavailable")
+        return _p[asset]
+    async def _cached_price(asset, _p=_price):
+        return _p.get(asset)
+    strategy_provider, price_provider = _cached_strat, _cached_price
     lock_conn = db_connect()
     if not try_reconciliation_lock(lock_conn):
         lock_conn.close()
