@@ -62,6 +62,10 @@ paper_lock = asyncio.Lock()
 
 database_ready = False
 monitor_task: asyncio.Task | None = None
+scanner_task: asyncio.Task | None = None
+scanner_lock = asyncio.Lock()
+scanner_last_scan: int | None = None
+scanner_last_error: str | None = None
 monitor_running = False
 monitor_last_check: int | None = None
 monitor_last_error: str | None = None
@@ -247,7 +251,7 @@ def set_setting(key: str, value):
 
 @app.on_event("startup")
 async def startup():
-    global paper_state, monitor_task, monitor_last_error
+    global paper_state, monitor_task, scanner_task, monitor_last_error
 
     await asyncio.to_thread(init_database)
 
@@ -272,6 +276,9 @@ async def startup():
 
             print("NEXUS: Background paper monitor started")
 
+            scanner_task = asyncio.create_task(scanner_loop())
+            print("NEXUS: Entry scanner started (autopilot default OFF)")
+
         except Exception as exc:
             monitor_last_error = str(exc)[:500]
             print("NEXUS STARTUP ERROR:", monitor_last_error)
@@ -279,7 +286,15 @@ async def startup():
 
 @app.on_event("shutdown")
 async def shutdown():
-    global monitor_task
+    global monitor_task, scanner_task
+
+    if scanner_task:
+        scanner_task.cancel()
+        try:
+            await scanner_task
+        except asyncio.CancelledError:
+            pass
+        scanner_task = None
 
     if monitor_task:
         monitor_task.cancel()
@@ -1286,6 +1301,7 @@ async def get_strategy(asset: str):
 
     return {
         "pair": pair,
+        "last_candle_time": candles5[-1]["time"] if candles5 else None,
         "candles_5m": len(candles5),
         "candles_15m": len(candles15),
         "timeframe_5m": a5,
@@ -1539,6 +1555,7 @@ async def refresh_positions():
                 )
 
                 del paper_state["positions"][trade_id]
+                sync_closed_position(closed)
 
             changed = True
 
@@ -1891,6 +1908,7 @@ async def paper_close(
         )
 
         del paper_state["positions"][key]
+        sync_closed_position(closed)
 
         await asyncio.to_thread(
             save_state,
@@ -2085,3 +2103,312 @@ async def balance_alias():
         return {"account": account_summary(paper_state),
                 "live_trading": False,
                 "autopilot": bool(get_setting("autopilot_enabled", False))}
+
+
+# =========================================================
+# v0.9.0 ENTRY SCANNER + PAPER AUTOPILOT
+# 60-second scanner, separate from the 10-second SL/TP monitor.
+# BTC/ETH only, completed 5m candles, two consecutive confirmations,
+# 0.25% risk, 1x leverage, one open position per asset, IST daily
+# loss limit 3%. Paper only: no exchange order endpoint is ever called.
+# =========================================================
+
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
+AUTOPILOT_RISK_PERCENT = 0.25
+AUTOPILOT_LEVERAGE = 1
+DAILY_LOSS_LIMIT_PCT = 3.0
+
+
+def _db_execute(sql, params=()):
+    with db_connect() as conn:
+        with conn.transaction():
+            return conn.execute(sql, params).fetchone()
+
+
+def log_scan(asset, price, signal, confirmations, action, reason):
+    if not database_ready:
+        return
+    try:
+        with db_connect() as conn:
+            with conn.transaction():
+                conn.execute(
+                    "INSERT INTO nexus_scan_logs "
+                    "(asset, price, signal, confirmations, action, reason) "
+                    "VALUES (%s,%s,%s,%s,%s,%s)",
+                    (asset, price, signal, confirmations, action, reason))
+    except Exception as exc:
+        print("NEXUS SCAN LOG ERROR:", str(exc)[:300])
+
+
+def load_confirmation(asset):
+    with db_connect() as conn:
+        row = conn.execute(
+            "SELECT signal, confirmations, last_candle_time "
+            "FROM nexus_confirmation_state WHERE asset=%s", (asset,)).fetchone()
+    if not row:
+        return {"signal": "NO_TRADE", "confirmations": 0, "last_candle_time": None}
+    return dict(row)
+
+
+def save_confirmation(asset, state):
+    with db_connect() as conn:
+        with conn.transaction():
+            conn.execute(
+                "INSERT INTO nexus_confirmation_state "
+                "(asset, signal, confirmations, last_candle_time, updated_at) "
+                "VALUES (%s,%s,%s,%s,NOW()) "
+                "ON CONFLICT (asset) DO UPDATE SET signal=EXCLUDED.signal, "
+                "confirmations=EXCLUDED.confirmations, "
+                "last_candle_time=EXCLUDED.last_candle_time, updated_at=NOW()",
+                (asset, state["signal"], state["confirmations"],
+                 state["last_candle_time"]))
+
+
+def reset_confirmation(asset, candle_time=None):
+    save_confirmation(asset, {"signal": "NO_TRADE", "confirmations": 0,
+                              "last_candle_time": candle_time})
+
+
+def sync_closed_position(closed):
+    """Mirror a closed paper position into v0.9 tables + ledger (once)."""
+    if not database_ready:
+        return
+    try:
+        with db_connect() as conn:
+            with conn.transaction():
+                conn.execute(
+                    "UPDATE nexus_paper_positions SET status='CLOSED', "
+                    "exit_price=%s, exit_fee=%s, realized_pnl=%s, "
+                    "close_reason=%s, closed_at=to_timestamp(%s) "
+                    "WHERE trade_id=%s AND status='OPEN'",
+                    (closed["exit_price"], closed["exit_fee"],
+                     closed["realized_pnl"], closed["close_reason"],
+                     closed["closed_at"], closed["trade_id"]))
+                exists = conn.execute(
+                    "SELECT 1 FROM nexus_ledger WHERE trade_id=%s "
+                    "AND entry_type='EXIT_PNL'", (closed["trade_id"],)).fetchone()
+                if not exists:
+                    balance = conn.execute(
+                        "SELECT COALESCE(SUM(amount),0) AS b FROM nexus_ledger"
+                    ).fetchone()["b"]
+                    # realized_pnl is net of entry+exit fees: record once.
+                    conn.execute(
+                        "INSERT INTO nexus_ledger (trade_id, entry_type, "
+                        "amount, balance_after, note) VALUES (%s,'EXIT_PNL',%s,%s,%s)",
+                        (closed["trade_id"], closed["realized_pnl"],
+                         float(balance) + float(closed["realized_pnl"]),
+                         "Paper close, net of fees: " + str(closed["close_reason"])))
+        reset_confirmation(closed["asset"])
+    except Exception as exc:
+        print("NEXUS SYNC CLOSE ERROR:", str(exc)[:300])
+
+
+def daily_loss_check():
+    """Returns True if trading may continue; trips kill switch at 3% IST loss."""
+    today = datetime.now(timezone.utc).astimezone(IST).date()
+    equity = account_summary(paper_state)["equity"]
+    with db_connect() as conn:
+        with conn.transaction():
+            row = conn.execute(
+                "SELECT start_equity, kill_switch FROM nexus_daily_state "
+                "WHERE day=%s", (today,)).fetchone()
+            if not row:
+                conn.execute(
+                    "INSERT INTO nexus_daily_state (day, start_equity) "
+                    "VALUES (%s,%s) ON CONFLICT (day) DO NOTHING",
+                    (today, equity))
+                return True
+            if row["kill_switch"]:
+                return False
+            start = float(row["start_equity"])
+            if start > 0 and (start - equity) >= start * DAILY_LOSS_LIMIT_PCT / 100:
+                conn.execute(
+                    "UPDATE nexus_daily_state SET kill_switch=TRUE, "
+                    "kill_reason=%s, updated_at=NOW() WHERE day=%s",
+                    (f"Daily loss limit reached: equity {equity:.2f} vs "
+                     f"start-of-day {start:.2f} (IST {today})", today))
+                conn.execute(
+                    "INSERT INTO nexus_settings (key, value, updated_at) "
+                    "VALUES ('autopilot_enabled','false'::jsonb,NOW()) "
+                    "ON CONFLICT (key) DO UPDATE SET value='false'::jsonb, "
+                    "updated_at=NOW()")
+                conn.execute(
+                    "INSERT INTO nexus_settings (key, value, updated_at) "
+                    "VALUES ('kill_switch',%s,NOW()) "
+                    "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, "
+                    "updated_at=NOW()",
+                    (Jsonb({"active": True, "reason": "daily_loss_limit",
+                            "day": str(today)}),))
+                return False
+    return True
+
+
+async def fresh_price(asset, price_provider=None):
+    if price_provider is not None:
+        return await price_provider(asset)
+    data = await get_futures_market_data()
+    pair = TEST_PAIRS[asset]
+    for row in data["markets"]:
+        if row["pair"] == pair and row["last_price"] > 0:
+            return float(row["last_price"])
+    return None
+
+
+async def scan_asset(asset, strategy_provider=None, price_provider=None):
+    """One asset scan. Returns a decision dict; never places real orders."""
+    provider = strategy_provider or get_strategy
+    try:
+        strategy = await provider(asset)
+    except Exception as exc:
+        log_scan(asset, None, None, None, "ERROR", f"strategy fetch failed: {exc}"[:300])
+        return {"asset": asset, "action": "ERROR", "reason": str(exc)[:200]}
+
+    signal = strategy.get("signal", "NO_TRADE")
+    candle_time = strategy.get("last_candle_time")
+    if candle_time is None:
+        # Derive from candle count is unsafe; require explicit timestamp.
+        log_scan(asset, None, signal, None, "SKIP", "missing candle timestamp")
+        return {"asset": asset, "action": "SKIP", "reason": "missing candle timestamp"}
+
+    state = load_confirmation(asset)
+    if candle_time == state.get("last_candle_time"):
+        log_scan(asset, None, signal, state["confirmations"], "SKIP",
+                 "same candle already counted")
+        return {"asset": asset, "action": "SKIP", "reason": "duplicate candle"}
+
+    if signal not in ("WATCH_LONG", "WATCH_SHORT"):
+        reset_confirmation(asset, candle_time)
+        log_scan(asset, None, signal, 0, "SKIP", "neutral signal, confirmation reset")
+        return {"asset": asset, "action": "SKIP", "reason": "neutral reset"}
+
+    if signal == state.get("signal"):
+        count = int(state.get("confirmations", 0)) + 1
+    else:
+        count = 1
+    save_confirmation(asset, {"signal": signal, "confirmations": count,
+                              "last_candle_time": candle_time})
+    if count < 2:
+        log_scan(asset, None, signal, count, "CONFIRMING",
+                 "first confirmation, waiting for next completed candle")
+        return {"asset": asset, "action": "CONFIRMING", "confirmations": count}
+
+    # Confirmed: consider entry.
+    async with paper_lock:
+        if any(p["asset"] == asset for p in paper_state["positions"].values()):
+            log_scan(asset, None, signal, count, "SKIP", "position already open")
+            return {"asset": asset, "action": "SKIP", "reason": "position already open"}
+
+        price = await fresh_price(asset, price_provider)
+        entry_ref = number(strategy.get("entry_reference"))
+        stop_ref = number(strategy.get("stop_loss_reference"))
+        target_ref = number(strategy.get("take_profit_reference"))
+        if not price or price <= 0 or entry_ref <= 0 or stop_ref <= 0 or target_ref <= 0:
+            log_scan(asset, price, signal, count, "SKIP", "stale/invalid market data")
+            return {"asset": asset, "action": "SKIP", "reason": "invalid data"}
+
+        # Preserve strategy distances around the fresh entry price.
+        if signal == "WATCH_LONG":
+            stop = price - (entry_ref - stop_ref)
+            target = price + (target_ref - entry_ref)
+        else:
+            stop = price + (stop_ref - entry_ref)
+            target = price - (entry_ref - target_ref)
+        distance = abs(price - stop)
+        if distance <= 0 or stop <= 0 or target <= 0:
+            log_scan(asset, price, signal, count, "SKIP", "invalid SL/TP")
+            return {"asset": asset, "action": "SKIP", "reason": "invalid SL/TP"}
+
+        account = account_summary(paper_state)
+        risk_amount = account["equity"] * AUTOPILOT_RISK_PERCENT / 100
+        quantity = round(risk_amount / distance, 8)
+        notional = quantity * price
+        margin = notional / AUTOPILOT_LEVERAGE
+        entry_fee = notional * FEE_RATE
+        if quantity <= 0 or margin + entry_fee > account["available_balance"]:
+            log_scan(asset, price, signal, count, "SKIP", "insufficient balance")
+            return {"asset": asset, "action": "SKIP", "reason": "insufficient balance"}
+
+        trade_id = paper_state["next_id"]
+        position = {
+            "trade_id": trade_id, "asset": asset, "pair": TEST_PAIRS[asset],
+            "side": "LONG" if signal == "WATCH_LONG" else "SHORT",
+            "signal": signal, "entry_price": price, "mark_price": price,
+            "stop_loss": stop, "take_profit": target, "quantity": quantity,
+            "notional": round(notional, 6), "leverage": AUTOPILOT_LEVERAGE,
+            "margin": round(margin, 6), "risk_amount": round(risk_amount, 6),
+            "entry_fee": round(entry_fee, 6),
+            "unrealized_pnl": -round(entry_fee, 6), "status": "OPEN",
+            "opened_at": int(time.time()),
+            "strategy_reason": strategy.get("reason", ""),
+        }
+        try:
+            with db_connect() as conn:
+                with conn.transaction():
+                    conn.execute(
+                        "INSERT INTO nexus_paper_positions (trade_id, asset, "
+                        "pair, side, signal, entry_price, quantity, stop_loss, "
+                        "take_profit, leverage, margin, risk_amount, entry_fee, "
+                        "status, strategy_reason, opened_at) VALUES "
+                        "(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'OPEN',%s,"
+                        "to_timestamp(%s))",
+                        (trade_id, asset, position["pair"], position["side"],
+                         signal, price, quantity, stop, target,
+                         AUTOPILOT_LEVERAGE, position["margin"],
+                         position["risk_amount"], position["entry_fee"],
+                         position["strategy_reason"], position["opened_at"]))
+        except Exception as exc:
+            log_scan(asset, price, signal, count, "SKIP",
+                     f"db duplicate/protection: {exc}"[:300])
+            return {"asset": asset, "action": "SKIP", "reason": "db protection"}
+
+        paper_state["next_id"] += 1
+        paper_state["positions"][str(trade_id)] = position
+        await asyncio.to_thread(save_state, paper_state)
+        reset_confirmation(asset, candle_time)
+        log_scan(asset, price, signal, count, "OPENED",
+                 f"paper {position['side']} trade {trade_id}, 0.25% risk, 1x")
+        return {"asset": asset, "action": "OPENED", "trade_id": trade_id}
+
+
+async def scan_once(strategy_provider=None, price_provider=None):
+    """One full BTC+ETH scan cycle. No entries when autopilot is OFF."""
+    global scanner_last_scan, scanner_last_error
+    if not database_ready:
+        return {"action": "SKIP", "reason": "database unavailable"}
+    if not bool(get_setting("autopilot_enabled", False)):
+        return {"action": "SKIP", "reason": "autopilot OFF"}
+    async with scanner_lock:
+        if not daily_loss_check():
+            log_scan("BTC", None, None, None, "DAILY_LOSS_STOP",
+                     "3% IST daily loss limit; autopilot disabled")
+            return {"action": "DAILY_LOSS_STOP"}
+        decisions = []
+        for asset in ("BTC", "ETH"):
+            try:
+                decisions.append(await scan_asset(asset, strategy_provider,
+                                                  price_provider))
+            except Exception as exc:
+                scanner_last_error = str(exc)[:300]
+                log_scan(asset, None, None, None, "ERROR", str(exc)[:300])
+                decisions.append({"asset": asset, "action": "ERROR"})
+        scanner_last_scan = int(time.time())
+        scanner_last_error = None
+        return {"action": "SCANNED", "decisions": decisions}
+
+
+async def scanner_loop(interval_seconds=60, max_iterations=None):
+    iterations = 0
+    while True:
+        try:
+            await scan_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print("NEXUS SCANNER ERROR:", str(exc)[:300])
+        iterations += 1
+        if max_iterations is not None and iterations >= max_iterations:
+            return
+        await asyncio.sleep(interval_seconds)

@@ -110,6 +110,7 @@ def test_rollback_sync_back_preserves_data(db_url):
 def test_auth_and_compatibility(db_url):
     from fastapi.testclient import TestClient
     import main
+    main.DATABASE_URL = db_url
     main.init_database()
     main.run_v090_migration()
     main.paper_state = main.load_state()
