@@ -2298,8 +2298,10 @@ def sync_closed_position(closed):
                         if upd.rowcount == 0 and cur.rowcount == 1:
                             raise RuntimeError("INTEGRITY_MISMATCH: ledger without open position")
                         if upd.rowcount == 0 and cur.rowcount == 0:
-                            st = conn.execute("SELECT status FROM nexus_paper_positions WHERE trade_id=%s", (closed["trade_id"],)).fetchone()
-                            if not st or st["status"] != "CLOSED":
+                            st = conn.execute("SELECT status, realized_pnl FROM nexus_paper_positions WHERE trade_id=%s", (closed["trade_id"],)).fetchone()
+                            rows = conn.execute("SELECT amount FROM nexus_ledger WHERE trade_id=%s AND entry_type='EXIT_PNL'", (closed["trade_id"],)).fetchall()
+                            if (not st or st["status"] != "CLOSED" or len(rows) != 1
+                                    or abs(float(rows[0]["amount"]) - float(st["realized_pnl"])) > 0.000001):
                                 raise RuntimeError("INTEGRITY_MISMATCH: unverified idempotent close")
                 except RuntimeError as exc:
                     if "INTEGRITY_MISMATCH" not in str(exc): raise
@@ -2329,14 +2331,20 @@ def daily_loss_check():
             realized = float(_c.execute(
                 "SELECT COALESCE(SUM(amount),0) AS b FROM nexus_ledger").fetchone()["b"])
             open_rows = _c.execute(
-                "SELECT trade_id, entry_fee FROM nexus_paper_positions "
-                "WHERE status='OPEN'").fetchall()
+                "SELECT trade_id, asset, side, entry_price, quantity, entry_fee "
+                "FROM nexus_paper_positions WHERE status='OPEN'").fetchall()
     except Exception:
         set_fail_closed("daily loss DB unavailable"); return False
     unreal = 0.0
     for r in open_rows:
         p = paper_state.get("positions", {}).get(str(r["trade_id"]))
-        if p: unreal += float(p.get("unrealized_pnl", 0))
+        mark = float(p.get("mark_price", 0)) if p else 0
+        if mark <= 0:
+            set_fail_closed("missing mark price for open position"); return False
+        gross = ((mark - float(r["entry_price"])) * float(r["quantity"])
+                 if r["side"] == "LONG" else
+                 (float(r["entry_price"]) - mark) * float(r["quantity"]))
+        unreal += gross - float(r["entry_fee"]) - mark * float(r["quantity"]) * FEE_RATE
     equity = realized + unreal
     with db_connect() as conn:
         with conn.transaction():

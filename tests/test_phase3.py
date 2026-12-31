@@ -297,6 +297,8 @@ def test_scanner_cancellation_releases_lock(m, monkeypatch):
     async def strat(asset):
         return {"signal": "NO_TRADE", "last_candle_time": int(time.time())}
     async def price(asset): return 100.0
+    with m.db_connect() as conn:
+        conn.execute("DELETE FROM nexus_paper_positions WHERE status='OPEN'")
     started = asyncio.Event()
     async def slow_scan(asset, sp=None, pp=None):
         started.set()
