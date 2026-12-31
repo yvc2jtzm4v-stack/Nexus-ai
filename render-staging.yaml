@@ -1,0 +1,21 @@
+# NEXUS AI v0.9.0 STAGING ONLY - do not use for production.
+# Create a separate Render Web Service from this blueprint/config:
+#   Repo: yvc2jtzm4v-stack/Nexus-ai
+#   Branch: feature/v0.9-paper-autopilot
+#   Build: pip install -r requirements.txt
+#   Start: uvicorn main:app --host 0.0.0.0 --port $PORT
+# Environment variables (set values in Render dashboard only, never in Git):
+#   DATABASE_URL      -> separate staging Neon database/branch (NOT production)
+#   NEXUS_ADMIN_TOKEN -> long random value chosen by the owner
+services:
+  - type: web
+    name: nexus-ai-api-staging
+    runtime: python
+    branch: feature/v0.9-paper-autopilot
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: NEXUS_ADMIN_TOKEN
+        sync: false
