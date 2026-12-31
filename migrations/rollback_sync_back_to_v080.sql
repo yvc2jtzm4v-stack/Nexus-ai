@@ -27,10 +27,22 @@ WITH rebuilt AS (
             WHERE entry_type IN ('MIGRATION_REALIZED_PNL', 'EXIT_PNL',
                                  'ENTRY_FEE', 'MANUAL_ADJUSTMENT')), 0),
         'positions', COALESCE((
-            SELECT jsonb_object_agg(trade_id::text, to_jsonb(p) - 'status')
+            SELECT jsonb_object_agg(trade_id::text,
+                       (to_jsonb(p) - 'status' - 'closed_at' - 'exit_price'
+                        - 'exit_fee' - 'realized_pnl' - 'close_reason')
+                       || jsonb_build_object(
+                            'opened_at', EXTRACT(EPOCH FROM opened_at)::bigint,
+                            'mark_price', entry_price,
+                            'unrealized_pnl', 0))
             FROM nexus_paper_positions p WHERE status = 'OPEN'), '{}'::jsonb),
         'trades', COALESCE((
-            SELECT jsonb_agg(to_jsonb(p) ORDER BY closed_at DESC)
+            SELECT jsonb_agg(
+                       to_jsonb(p) || jsonb_build_object(
+                            'opened_at', EXTRACT(EPOCH FROM opened_at)::bigint,
+                            'closed_at', EXTRACT(EPOCH FROM closed_at)::bigint,
+                            'mark_price', exit_price,
+                            'unrealized_pnl', realized_pnl)
+                       ORDER BY closed_at DESC)
             FROM nexus_paper_positions p WHERE status = 'CLOSED'), '[]'::jsonb),
         'next_id', COALESCE((SELECT MAX(trade_id) + 1
                              FROM nexus_paper_positions), 1)

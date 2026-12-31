@@ -139,7 +139,7 @@ SELECT
     COALESCE((p.value->>'risk_amount')::numeric, 0),
     COALESCE((p.value->>'entry_fee')::numeric, 0),
     'OPEN', p.value->>'strategy_reason',
-    to_timestamp(COALESCE((p.value->>'opened_at')::bigint, 0))
+    CASE WHEN p.value->>'opened_at' ~ '^[0-9]+$' THEN to_timestamp((p.value->>'opened_at')::bigint) ELSE (p.value->>'opened_at')::timestamptz END
 FROM nexus_paper_state s, jsonb_each(s.state->'positions') AS p
 WHERE s.id = 1
 ON CONFLICT (trade_id) DO NOTHING;
@@ -160,8 +160,8 @@ SELECT
     (t->>'exit_price')::numeric, (t->>'exit_fee')::numeric,
     (t->>'realized_pnl')::numeric, 'CLOSED', t->>'close_reason',
     t->>'strategy_reason',
-    to_timestamp(COALESCE((t->>'opened_at')::bigint, 0)),
-    to_timestamp(COALESCE((t->>'closed_at')::bigint, 0))
+    CASE WHEN t->>'opened_at' ~ '^[0-9]+$' THEN to_timestamp((t->>'opened_at')::bigint) ELSE (t->>'opened_at')::timestamptz END,
+    CASE WHEN t->>'closed_at' ~ '^[0-9]+$' THEN to_timestamp((t->>'closed_at')::bigint) ELSE (t->>'closed_at')::timestamptz END
 FROM nexus_paper_state s, jsonb_array_elements(s.state->'trades') AS t
 WHERE s.id = 1
 ON CONFLICT (trade_id) DO NOTHING;

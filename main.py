@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import os
 import time
 import math
@@ -12,18 +13,18 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 
 # =========================================================
-# NEXUS AI v0.8.0
-# Persistent Paper Trading + Background Monitor
+# NEXUS AI v0.9.0
+# Persistent Paper Trading + Background Monitor + DB migration + admin auth
 # SIMULATION ONLY - NO LIVE ORDERS
 # =========================================================
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 BASE_URL = "https://api.coindcx.com"
 PUBLIC_URL = "https://public.coindcx.com"
 
@@ -173,6 +174,74 @@ def require_database():
 
 
 # =========================================================
+# ADMIN AUTHENTICATION (state-changing endpoints)
+# Token comes only from the NEXUS_ADMIN_TOKEN environment variable.
+# Missing token configuration fails safely: POST endpoints are disabled.
+# =========================================================
+
+def require_admin(request: Request):
+    configured = os.getenv("NEXUS_ADMIN_TOKEN", "")
+    if not configured:
+        raise HTTPException(
+            status_code=503,
+            detail="Admin token not configured. State-changing endpoints disabled."
+        )
+    provided = request.headers.get("x-admin-token", "")
+    if not provided or not hmac.compare_digest(provided, configured):
+        raise HTTPException(status_code=401, detail="Invalid or missing admin token.")
+
+
+# =========================================================
+# v0.9.0 DATABASE MIGRATION
+# Additive, idempotent, transactional. Existing v0.8.0 state is backed up
+# inside the SQL itself and never reset. Autopilot stays OFF; no trades
+# are placed during migration.
+# =========================================================
+
+def run_v090_migration():
+    migration_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "migrations", "001_v090_paper_autopilot.sql",
+    )
+    with open(migration_path, "r", encoding="utf-8") as fh:
+        script = fh.read()
+    # The app manages the transaction; strip the script-level markers.
+    lines = [ln for ln in script.splitlines()
+             if ln.strip().upper() not in ("BEGIN;", "COMMIT;")]
+    with db_connect() as conn:
+        with conn.transaction():
+            conn.execute("\n".join(lines))
+
+
+def get_setting(key: str, default=None):
+    if not database_ready:
+        return default
+    try:
+        with db_connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM nexus_settings WHERE key = %s", (key,)
+            ).fetchone()
+        return row["value"] if row else default
+    except Exception:
+        return default
+
+
+def set_setting(key: str, value):
+    require_database()
+    with db_connect() as conn:
+        with conn.transaction():
+            conn.execute(
+                """
+                INSERT INTO nexus_settings (key, value, updated_at)
+                VALUES (%s, %s, NOW())
+                ON CONFLICT (key) DO UPDATE
+                    SET value = EXCLUDED.value, updated_at = NOW()
+                """,
+                (key, Jsonb(value)),
+            )
+
+
+# =========================================================
 # STARTUP / SHUTDOWN / BACKGROUND MONITOR
 # =========================================================
 
@@ -181,6 +250,16 @@ async def startup():
     global paper_state, monitor_task, monitor_last_error
 
     await asyncio.to_thread(init_database)
+
+    if database_ready:
+        try:
+            await asyncio.to_thread(run_v090_migration)
+            print("NEXUS: v0.9.0 database migration applied (idempotent)")
+        except Exception as exc:
+            # Fail safely: paper trading stays disabled on migration error.
+            globals()["database_ready"] = False
+            monitor_last_error = ("migration failed: " + str(exc))[:500]
+            print("NEXUS MIGRATION ERROR:", monitor_last_error)
 
     if database_ready:
         try:
@@ -359,7 +438,7 @@ async def system_status():
         },
 
         "live_trading": False,
-        "autopilot": False,
+        "autopilot": bool(get_setting("autopilot_enabled", False)),
         "api_key_configured": False,
         "execution_enabled": False,
         "mode": "paper_simulation_only",
@@ -1561,7 +1640,7 @@ async def paper_trades(
 # OPEN PAPER POSITION
 # =========================================================
 
-@app.post("/api/v1/paper/open")
+@app.post("/api/v1/paper/open", dependencies=[Depends(require_admin)])
 async def paper_open(
     request: PaperOpenRequest
 ):
@@ -1743,7 +1822,7 @@ async def paper_open(
 # MANUAL PAPER CLOSE
 # =========================================================
 
-@app.post("/api/v1/paper/close")
+@app.post("/api/v1/paper/close", dependencies=[Depends(require_admin)])
 async def paper_close(
     request: PaperCloseRequest
 ):
@@ -1961,3 +2040,48 @@ async def paper_tp_self_test():
         "exchange_contacted": False,
         "live_trading": False,
     }
+
+
+# =========================================================
+# v0.9.0 AUTOPILOT CONTROL (setting only; scanner not implemented yet)
+# Autopilot defaults OFF. Toggling this setting places no trades.
+# Live trading remains permanently disabled in v0.9.0.
+# =========================================================
+
+@app.post("/autopilot/on", dependencies=[Depends(require_admin)])
+@app.post("/api/v1/autopilot/on", dependencies=[Depends(require_admin)])
+async def autopilot_on():
+    set_setting("autopilot_enabled", True)
+    return {"autopilot": True, "live_trading": False,
+            "note": "Setting saved. Scanner implementation pending approval."}
+
+
+@app.post("/autopilot/off", dependencies=[Depends(require_admin)])
+@app.post("/api/v1/autopilot/off", dependencies=[Depends(require_admin)])
+async def autopilot_off():
+    set_setting("autopilot_enabled", False)
+    return {"autopilot": False, "live_trading": False}
+
+
+@app.get("/status")
+async def status_alias():
+    return await system_status()
+
+
+@app.get("/positions")
+async def positions_alias():
+    return await paper_positions()
+
+
+@app.get("/trades")
+async def trades_alias(limit: int = Query(50, ge=1, le=200)):
+    return await paper_trades(limit=limit)
+
+
+@app.get("/balance")
+async def balance_alias():
+    require_database()
+    async with paper_lock:
+        return {"account": account_summary(paper_state),
+                "live_trading": False,
+                "autopilot": bool(get_setting("autopilot_enabled", False))}
