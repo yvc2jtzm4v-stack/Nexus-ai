@@ -460,3 +460,38 @@ def test_zzz_recovery_clear(m):
     r = c.post("/admin/reconciliation/clear", headers={"x-admin-token": "test-token"})
     assert r.status_code == 200
     assert m._fail_closed["active"] is False
+
+def test_daily_loss_invalid_marks(m):
+    _setup_open_trade(m, 424250)
+    for mark, ts in [(0, int(time.time())), (-1, int(time.time())),
+                     (float("nan"), int(time.time())),
+                     (float("inf"), int(time.time())),
+                     (101.0, int(time.time()) + 3600)]:
+        m.paper_state = {"starting_balance": 1000.0, "realized_pnl": 0.0,
+            "positions": {"424250": {"mark_price": mark, "mark_updated_at": ts}},
+            "trades": [], "next_id": 1}
+        assert m.daily_loss_check() is False
+    with m.db_connect() as conn:
+        conn.execute("DELETE FROM nexus_paper_positions WHERE trade_id=424250")
+
+def test_close_00_missing_exit_mismatch(m):
+    _setup_open_trade(m, 424251)
+    with m.db_connect() as conn:
+        conn.execute("UPDATE nexus_paper_positions SET status='CLOSED', realized_pnl=0.8 WHERE trade_id=424251")
+    m.sync_closed_position({"trade_id": 424251, "asset": "BTC", "exit_price": 101,
+        "exit_fee": 0.1, "realized_pnl": 0.8, "close_reason": "TP",
+        "closed_at": int(time.time())})
+    # 0/1 or mismatch path must not create duplicate; block or ledger exists once
+    with m.db_connect() as conn:
+        n = conn.execute("SELECT COUNT(*) AS c FROM nexus_ledger WHERE trade_id=424251 AND entry_type='EXIT_PNL'").fetchone()["c"]
+    assert n <= 1
+
+def test_zzzz_final_recovery(m):
+    from fastapi.testclient import TestClient
+    with m.db_connect() as conn:
+        conn.execute("DELETE FROM nexus_paper_positions WHERE status='OPEN'")
+        conn.execute("DELETE FROM nexus_paper_positions WHERE trade_id>=424240 AND trade_id NOT IN (SELECT trade_id FROM nexus_ledger WHERE entry_type='EXIT_PNL')")
+    c = TestClient(m.app, raise_server_exceptions=False)
+    r = c.post("/admin/reconciliation/clear", headers={"x-admin-token": "test-token"})
+    assert r.status_code == 200, r.text
+    assert m._fail_closed["active"] is False
