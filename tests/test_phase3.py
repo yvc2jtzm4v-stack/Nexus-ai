@@ -358,6 +358,9 @@ def test_close_first_then_clear(m):
     assert not t1.is_alive() and not t2.is_alive()
     assert out["r"] == 409
     _assert_closed_once(m, 424245)
+    c = TestClient(m.app, raise_server_exceptions=False)
+    r = c.post("/admin/reconciliation/clear", headers={"x-admin-token": "test-token"})
+    assert r.status_code == 200
 
 def test_clear_first_then_close(m):
     import threading
@@ -388,6 +391,10 @@ def test_clear_first_then_close(m):
     assert not t1.is_alive() and not t2.is_alive()
     assert out["r"] == 200
     assert m._fail_closed["active"] is True
+    with m.db_connect() as conn:
+        pos = conn.execute("SELECT status FROM nexus_paper_positions WHERE trade_id=424246").fetchone()
+        n = conn.execute("SELECT COUNT(*) AS c FROM nexus_ledger WHERE trade_id=424246 AND entry_type='EXIT_PNL'").fetchone()["c"]
+    assert pos["status"] == "OPEN" and n == 0
     m._fail_closed["active"] = False
     m.sync_closed_position({"trade_id": 424246, "asset": "BTC",
         "exit_price": 101, "exit_fee": 0.1, "realized_pnl": 0.8,

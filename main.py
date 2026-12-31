@@ -2295,6 +2295,8 @@ def sync_closed_position(closed):
                              "Paper close, net of fees: " + str(closed["close_reason"])))
                         if cur.rowcount == 0 and upd.rowcount == 1:
                             raise RuntimeError("INTEGRITY_MISMATCH: EXIT_PNL exists")
+                        if upd.rowcount == 0 and cur.rowcount == 1:
+                            raise RuntimeError("INTEGRITY_MISMATCH: ledger without open position")
                 except RuntimeError as exc:
                     if "INTEGRITY_MISMATCH" not in str(exc): raise
                     set_fail_closed("integrity mismatch on close")
@@ -2617,7 +2619,13 @@ def _reconciliation_check_conn(conn):
         start = conn.execute("SELECT amount FROM nexus_ledger WHERE entry_type='STARTING_BALANCE'").fetchone()
         dup = conn.execute("SELECT COUNT(*) AS c FROM (SELECT trade_id FROM nexus_ledger WHERE entry_type='EXIT_PNL' GROUP BY trade_id HAVING COUNT(*)>1) d").fetchone()["c"]
         orphan = conn.execute("SELECT COUNT(*) AS c FROM nexus_ledger l LEFT JOIN nexus_paper_positions p ON p.trade_id=l.trade_id WHERE l.entry_type='EXIT_PNL' AND p.trade_id IS NULL").fetchone()["c"]
-    clean = start is not None and dup == 0 and orphan == 0
+    expected = None
+    if start is not None:
+        mig = conn.execute("SELECT COALESCE(SUM(amount),0) AS b FROM nexus_ledger WHERE entry_type='MIGRATION_REALIZED_PNL'").fetchone()["b"]
+        exits = conn.execute("SELECT COALESCE(SUM(amount),0) AS b FROM nexus_ledger WHERE entry_type='EXIT_PNL'").fetchone()["b"]
+        expected = float(start["amount"]) + float(mig) + float(exits)
+    drift = expected is None or abs(float(bal) - expected) > 0.000001
+    clean = start is not None and dup == 0 and orphan == 0 and not drift
     return clean, {"ledger_balance": float(bal), "duplicates": dup, "orphans": orphan,
                    "starting_balance_present": start is not None}
 
