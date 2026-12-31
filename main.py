@@ -2524,6 +2524,30 @@ async def scan_once(strategy_provider=None, price_provider=None):
     block = get_setting("reconciliation_block", {}) or {}
     if isinstance(block, dict) and block.get("active"):
         return {"action": "SKIP", "reason": "reconciliation block active"}
+    # Prefetch market data BEFORE holding DB lock (no network under lock).
+    prefetched = {}
+    if strategy_provider is None and price_provider is None:
+        for asset in ("BTC", "ETH"):
+            try: prefetched[asset] = await get_strategy(asset)
+            except Exception: prefetched[asset] = None
+        async def _cached(asset, _p=prefetched):
+            if _p.get(asset) is None: raise RuntimeError("strategy unavailable")
+            return _p[asset]
+        strategy_provider = _cached
+    lock_conn = db_connect()
+    if not try_reconciliation_lock(lock_conn):
+        lock_conn.close()
+        return {"action": "SKIP", "reason": "reconciliation lock held"}
+    try:
+        block = get_setting("reconciliation_block", {}) or {}
+        if isinstance(block, dict) and block.get("active"):
+            return {"action": "SKIP", "reason": "reconciliation block active"}
+        return await _scan_once_locked(strategy_provider, price_provider)
+    finally:
+        release_reconciliation_lock(lock_conn); lock_conn.close()
+
+async def _scan_once_locked(strategy_provider=None, price_provider=None):
+    global scanner_last_scan, scanner_last_error
     async with scanner_lock:
         if not daily_loss_check():
             log_scan("BTC", None, None, None, "DAILY_LOSS_STOP",
@@ -2569,9 +2593,15 @@ def release_reconciliation_lock(conn):
     try: conn.execute("SELECT pg_advisory_unlock(%s)", (RECONCILIATION_LOCK_KEY,))
     except Exception: pass
 
-def reconciliation_check():
+def reconciliation_check(conn=None):
     """Read-only drift check vs authoritative tables. Returns (clean, details)."""
+    if conn is not None:
+        return _reconciliation_check_conn(conn)
     with db_connect() as conn:
+        return _reconciliation_check_conn(conn)
+
+def _reconciliation_check_conn(conn):
+    if True:
         bal = conn.execute("SELECT COALESCE(SUM(amount),0) AS b FROM nexus_ledger").fetchone()["b"]
         start = conn.execute("SELECT amount FROM nexus_ledger WHERE entry_type='STARTING_BALANCE'").fetchone()
         dup = conn.execute("SELECT COUNT(*) AS c FROM (SELECT trade_id FROM nexus_ledger WHERE entry_type='EXIT_PNL' GROUP BY trade_id HAVING COUNT(*)>1) d").fetchone()["c"]
@@ -2582,22 +2612,24 @@ def reconciliation_check():
 
 @app.post("/admin/reconciliation/clear", dependencies=[Depends(require_admin)])
 async def clear_reconciliation_block(request: Request):
-    with db_connect() as lock_conn:
-        if not try_reconciliation_lock(lock_conn):
+    # Lock order: advisory lock -> settings row lock -> ledger reads.
+    with db_connect() as conn:
+        if not try_reconciliation_lock(conn):
             raise HTTPException(status_code=409, detail="reconciliation in progress")
         try:
-            lock_conn.execute("SELECT value FROM nexus_settings WHERE key='reconciliation_block' FOR UPDATE")
-            lock_conn.commit()  # release row lock; session advisory lock still held
-            return await _clear_reconciliation_locked(request)
+            with conn.transaction():
+                conn.execute("SELECT value FROM nexus_settings WHERE key='reconciliation_block' FOR UPDATE")
+                clean, details = reconciliation_check(conn)
+                if not clean:
+                    audit_auth(request, "clear_rejected_drift")
+                    raise HTTPException(status_code=409, detail={"drift": details})
+                conn.execute(
+                  "INSERT INTO nexus_settings (key,value,updated_at) VALUES "
+                  "('reconciliation_block',%s,NOW()) ON CONFLICT (key) DO UPDATE "
+                  "SET value=EXCLUDED.value, updated_at=NOW()",
+                  (Jsonb({"active": False, "reviewed_at": int(time.time()),
+                          "reviewed_by": "admin"}),))
+            audit_auth(request, "clear_allowed")
+            return {"cleared": True, "details": details}
         finally:
-            release_reconciliation_lock(lock_conn)
-
-async def _clear_reconciliation_locked(request: Request):
-    clean, details = reconciliation_check()
-    if not clean:
-        audit_auth(request, "clear_rejected_drift")
-        raise HTTPException(status_code=409, detail={"drift": details})
-    set_setting("reconciliation_block", {"active": False,
-                "reviewed_at": int(time.time()), "reviewed_by": "admin"})
-    audit_auth(request, "clear_allowed")
-    return {"cleared": True, "details": details}
+            release_reconciliation_lock(conn)

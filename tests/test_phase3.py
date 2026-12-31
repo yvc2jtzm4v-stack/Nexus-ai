@@ -104,3 +104,18 @@ def test_clear_with_drift_409(m):
 def test_zzz_cleanup(m):
     m.set_setting("reconciliation_block", {"active": False})
     m._fail_closed["active"] = False
+
+def test_scanner_skips_when_lock_held(m):
+    import asyncio
+    m.set_setting("autopilot_enabled", True)
+    m.set_setting("reconciliation_block", {"active": False})
+    c = m.db_connect()
+    try:
+        assert m.try_reconciliation_lock(c)
+        async def strat(asset):
+            return {"signal": "NO_TRADE", "last_candle_time": int(time.time())}
+        r = asyncio.run(m.scan_once(strategy_provider=strat))
+        assert r["reason"] == "reconciliation lock held"
+    finally:
+        m.release_reconciliation_lock(c); c.close()
+        m.set_setting("autopilot_enabled", False)
