@@ -2297,6 +2297,10 @@ def sync_closed_position(closed):
                             raise RuntimeError("INTEGRITY_MISMATCH: EXIT_PNL exists")
                         if upd.rowcount == 0 and cur.rowcount == 1:
                             raise RuntimeError("INTEGRITY_MISMATCH: ledger without open position")
+                        if upd.rowcount == 0 and cur.rowcount == 0:
+                            st = conn.execute("SELECT status FROM nexus_paper_positions WHERE trade_id=%s", (closed["trade_id"],)).fetchone()
+                            if not st or st["status"] != "CLOSED":
+                                raise RuntimeError("INTEGRITY_MISMATCH: unverified idempotent close")
                 except RuntimeError as exc:
                     if "INTEGRITY_MISMATCH" not in str(exc): raise
                     set_fail_closed("integrity mismatch on close")
@@ -2318,7 +2322,22 @@ def sync_closed_position(closed):
 def daily_loss_check():
     """Returns True if trading may continue; trips kill switch at 3% IST loss."""
     today = datetime.now(timezone.utc).astimezone(IST).date()
-    equity = account_summary(paper_state)["equity"]
+    # Authoritative DB equity: ledger realized + unrealized from OPEN rows
+    # (mark from in-memory cache only for price; fees per accounting rules).
+    try:
+        with db_connect() as _c:
+            realized = float(_c.execute(
+                "SELECT COALESCE(SUM(amount),0) AS b FROM nexus_ledger").fetchone()["b"])
+            open_rows = _c.execute(
+                "SELECT trade_id, entry_fee FROM nexus_paper_positions "
+                "WHERE status='OPEN'").fetchall()
+    except Exception:
+        set_fail_closed("daily loss DB unavailable"); return False
+    unreal = 0.0
+    for r in open_rows:
+        p = paper_state.get("positions", {}).get(str(r["trade_id"]))
+        if p: unreal += float(p.get("unrealized_pnl", 0))
+    equity = realized + unreal
     with db_connect() as conn:
         with conn.transaction():
             row = conn.execute(
