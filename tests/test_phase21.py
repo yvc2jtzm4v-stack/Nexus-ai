@@ -159,3 +159,38 @@ def test_refresh_positions_monitor_sl_first_gap(m, monkeypatch):
     run(m.refresh_positions())
     assert m.paper_state["positions"] == {}
     assert m.paper_state["trades"][0]["close_reason"] == "STOP_LOSS"
+
+def _monitor_case(m, monkeypatch, candles):
+    p = pos(); p["trade_id"] = 7; p["mark_price"] = 100.5
+    m.paper_state["positions"] = {"7": p}; m.paper_state["trades"] = []
+    async def fake_market():
+        return {"markets": [{"pair": "B-BTC_USDT", "last_price": 100.5}]}
+    async def fake_candles(pair, count=2):
+        if candles == "unavailable":
+            raise RuntimeError("api down")
+        return candles
+    monkeypatch.setattr(m, "get_futures_market_data", fake_market)
+    monkeypatch.setattr(m, "get_futures_candles", fake_candles)
+    monkeypatch.setattr(m, "save_state", lambda state: None)
+    monkeypatch.setattr(m, "sync_closed_position", lambda closed: None)
+    run(m.refresh_positions())
+
+def test_monitor_stale_candle_fallback(m, monkeypatch):
+    old_ms = (int(time.time()) - 3600) * 1000
+    _monitor_case(m, monkeypatch, [{"time": old_ms, "high": 103.0, "low": 98.0}])
+    assert "7" in m.paper_state["positions"]  # last price only: no close
+
+def test_monitor_invalid_high_low_fallback(m, monkeypatch):
+    fresh_ms = int(time.time()) * 1000
+    _monitor_case(m, monkeypatch, [{"time": fresh_ms, "high": 98.0, "low": 103.0}])
+    assert "7" in m.paper_state["positions"]
+
+def test_monitor_unavailable_candle_fallback(m, monkeypatch):
+    _monitor_case(m, monkeypatch, "unavailable")
+    assert "7" in m.paper_state["positions"]
+
+def test_monitor_fresh_candle_sl_first(m, monkeypatch):
+    fresh_ms = (int(time.time()) - 300) * 1000
+    _monitor_case(m, monkeypatch, [{"time": fresh_ms, "high": 103.0, "low": 98.0}])
+    assert m.paper_state["positions"] == {}
+    assert m.paper_state["trades"][0]["close_reason"] == "STOP_LOSS"

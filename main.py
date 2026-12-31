@@ -1524,8 +1524,17 @@ async def refresh_positions():
             candles = await get_futures_candles(pair, count=2)
             if candles:
                 last = candles[-1]
-                if last["high"] >= last["low"] > 0:
-                    candle_ranges[pair] = (last["high"], last["low"])
+                high, low = last.get("high"), last.get("low")
+                valid = (
+                    normalize_candle_epoch(last.get("time")) is not None
+                    and isinstance(high, (int, float))
+                    and isinstance(low, (int, float))
+                    and high == high and low == low  # not NaN
+                    and abs(high) != float("inf") and abs(low) != float("inf")
+                    and high >= low > 0
+                )
+                if valid:
+                    candle_ranges[pair] = (float(high), float(low))
         except Exception:
             pass
 
