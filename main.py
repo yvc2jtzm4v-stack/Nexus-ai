@@ -2263,7 +2263,7 @@ def sync_closed_position(closed):
     try:
         with db_connect() as conn:
             with conn.transaction():
-                conn.execute(
+                upd = conn.execute(
                     "UPDATE nexus_paper_positions SET status='CLOSED', "
                     "exit_price=%s, exit_fee=%s, realized_pnl=%s, "
                     "close_reason=%s, closed_at=to_timestamp(%s) "
@@ -2281,11 +2281,29 @@ def sync_closed_position(closed):
                     (closed["trade_id"], closed["realized_pnl"],
                      float(balance) + float(closed["realized_pnl"]),
                      "Paper close, net of fees: " + str(closed["close_reason"])))
-                if cur.rowcount == 0:
+                if cur.rowcount == 0 and upd.rowcount == 1:
                     raise RuntimeError("INTEGRITY_MISMATCH: EXIT_PNL exists")
+                # upd 0 + existing EXIT_PNL = idempotent retry, no-op
         reset_confirmation(closed["asset"])
     except Exception as exc:
         print("NEXUS SYNC CLOSE ERROR:", str(exc)[:300])
+        if "INTEGRITY_MISMATCH" in str(exc):
+            set_fail_closed("integrity mismatch on close")
+            try:
+                with db_connect() as conn:
+                    if try_reconciliation_lock(conn):
+                        try:
+                            with conn.transaction():
+                                conn.execute(
+                                  "INSERT INTO nexus_settings (key,value,updated_at) "
+                                  "VALUES ('reconciliation_block',%s,NOW()) "
+                                  "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=NOW()",
+                                  (Jsonb({"active": True, "reason": "integrity mismatch",
+                                          "detected_at": int(time.time())}),))
+                        finally:
+                            release_reconciliation_lock(conn)
+            except Exception:
+                pass  # fail-closed flag remains set
 
 
 def daily_loss_check():
@@ -2501,6 +2519,8 @@ async def scan_once(strategy_provider=None, price_provider=None):
         return {"action": "SKIP", "reason": "database unavailable"}
     if not bool(get_setting("autopilot_enabled", False)):
         return {"action": "SKIP", "reason": "autopilot OFF"}
+    if _fail_closed["active"]:
+        return {"action": "SKIP", "reason": "fail-closed: " + str(_fail_closed["reason"])}
     block = get_setting("reconciliation_block", {}) or {}
     if isinstance(block, dict) and block.get("active"):
         return {"action": "SKIP", "reason": "reconciliation block active"}
@@ -2538,6 +2558,17 @@ async def scanner_loop(interval_seconds=60, max_iterations=None):
         await asyncio.sleep(interval_seconds)
 
 
+RECONCILIATION_LOCK_KEY = 90210
+_fail_closed = {"active": False, "reason": None}
+def set_fail_closed(reason):
+    _fail_closed["active"] = True; _fail_closed["reason"] = reason
+def try_reconciliation_lock(conn):
+    return bool(conn.execute("SELECT pg_try_advisory_lock(%s) AS ok",
+                             (RECONCILIATION_LOCK_KEY,)).fetchone()["ok"])
+def release_reconciliation_lock(conn):
+    try: conn.execute("SELECT pg_advisory_unlock(%s)", (RECONCILIATION_LOCK_KEY,))
+    except Exception: pass
+
 def reconciliation_check():
     """Read-only drift check vs authoritative tables. Returns (clean, details)."""
     with db_connect() as conn:
@@ -2551,6 +2582,17 @@ def reconciliation_check():
 
 @app.post("/admin/reconciliation/clear", dependencies=[Depends(require_admin)])
 async def clear_reconciliation_block(request: Request):
+    with db_connect() as lock_conn:
+        if not try_reconciliation_lock(lock_conn):
+            raise HTTPException(status_code=409, detail="reconciliation in progress")
+        try:
+            lock_conn.execute("SELECT value FROM nexus_settings WHERE key='reconciliation_block' FOR UPDATE")
+            lock_conn.commit()  # release row lock; session advisory lock still held
+            return await _clear_reconciliation_locked(request)
+        finally:
+            release_reconciliation_lock(lock_conn)
+
+async def _clear_reconciliation_locked(request: Request):
     clean, details = reconciliation_check()
     if not clean:
         audit_auth(request, "clear_rejected_drift")

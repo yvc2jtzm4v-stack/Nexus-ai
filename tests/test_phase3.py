@@ -55,3 +55,52 @@ def test_block_clear_endpoint(m):
     r = c.post("/admin/reconciliation/clear", headers={"x-admin-token": "test-token"})
     assert r.status_code == 200 and r.json()["cleared"] is True
     assert not (m.get_setting("reconciliation_block", {}) or {}).get("active")
+
+def test_two_connection_advisory_lock(m):
+    c1 = m.db_connect(); c2 = m.db_connect()
+    try:
+        assert m.try_reconciliation_lock(c1) is True
+        assert m.try_reconciliation_lock(c2) is False
+        m.release_reconciliation_lock(c1)
+        assert m.try_reconciliation_lock(c2) is True
+        m.release_reconciliation_lock(c2)
+    finally:
+        c1.close(); c2.close()
+
+def test_lock_held_across_rollback(m):
+    c1 = m.db_connect(); c2 = m.db_connect()
+    try:
+        assert m.try_reconciliation_lock(c1)
+        with pytest.raises(Exception):
+            with c1.transaction():
+                c1.execute("SELECT 1/0")
+        # session lock survives rollback
+        assert m.try_reconciliation_lock(c2) is False
+        m.release_reconciliation_lock(c1)
+    finally:
+        c1.close(); c2.close()
+
+def test_fail_closed_blocks_scan(m):
+    import asyncio
+    m.set_setting("autopilot_enabled", True)
+    m.set_fail_closed("test mismatch")
+    r = asyncio.run(m.scan_once())
+    assert r["reason"].startswith("fail-closed")
+    m._fail_closed["active"] = False
+    m.set_setting("autopilot_enabled", False)
+
+def test_clear_with_drift_409(m):
+    from fastapi.testclient import TestClient
+    with m.db_connect() as conn:
+        conn.execute("DELETE FROM nexus_ledger WHERE entry_type='STARTING_BALANCE'")
+    m.set_setting("reconciliation_block", {"active": True, "reason": "drift"})
+    c = TestClient(m.app, raise_server_exceptions=False)
+    r = c.post("/admin/reconciliation/clear", headers={"x-admin-token": "test-token"})
+    assert r.status_code == 409
+    assert (m.get_setting("reconciliation_block", {}) or {}).get("active")
+    with m.db_connect() as conn:
+        conn.execute("INSERT INTO nexus_ledger (entry_type,amount,balance_after) VALUES ('STARTING_BALANCE',1000,1000)")
+
+def test_zzz_cleanup(m):
+    m.set_setting("reconciliation_block", {"active": False})
+    m._fail_closed["active"] = False
