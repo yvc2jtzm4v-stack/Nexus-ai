@@ -330,54 +330,42 @@ def _assert_closed_once(m, tid):
     assert pos["status"] == "CLOSED" and n == 1
 
 def test_close_first_then_clear(m):
+    # External connection holds lock = close writer in progress;
+    # clear must fail exactly 409, then succeed after release.
+    import threading
     from fastapi.testclient import TestClient
     _setup_open_trade(m, 424245)
     m.set_setting("reconciliation_block", {"active": True, "reason": "orderA"})
-    import threading
-    barrier = threading.Barrier(2); out = {}; order = []
-    orig_lock = m.try_reconciliation_lock
-    def recording_lock(conn):
-        ok = orig_lock(conn)
-        if ok: order.append(threading.current_thread().name)
-        return ok
-    m.try_reconciliation_lock = recording_lock
-    def do_close():
-        barrier.wait(timeout=10)
-        m.sync_closed_position({"trade_id": 424245, "asset": "BTC", "exit_price": 101,
-            "exit_fee": 0.1, "realized_pnl": 0.8, "close_reason": "TP",
-            "closed_at": int(time.time())})
+    holder = m.db_connect(); assert m.try_reconciliation_lock(holder)
+    out = {}
     def do_clear():
-        barrier.wait(timeout=10)
         c = TestClient(m.app, raise_server_exceptions=False)
         out["r"] = c.post("/admin/reconciliation/clear",
                           headers={"x-admin-token": "test-token"}).status_code
-    t1 = threading.Thread(target=do_close, name="close")
-    t2 = threading.Thread(target=do_clear, name="clear")
-    t1.start(); t2.start(); t1.join(30); t2.join(30)
-    m.try_reconciliation_lock = orig_lock
-    assert not t1.is_alive() and not t2.is_alive()
-    assert out["r"] in (200, 409)
-    assert len(order) >= 1
+    t = threading.Thread(target=do_clear); t.start(); t.join(30)
+    assert not t.is_alive() and out["r"] == 409
+    m.release_reconciliation_lock(holder); holder.close()
+    m.sync_closed_position({"trade_id": 424245, "asset": "BTC", "exit_price": 101,
+        "exit_fee": 0.1, "realized_pnl": 0.8, "close_reason": "TP",
+        "closed_at": int(time.time())})
     _assert_closed_once(m, 424245)
 
 def test_clear_first_then_close(m):
-    from fastapi.testclient import TestClient
+    # Lock held = clear in progress; close writer must fail-closed
+    # without mutating, then succeed after release.
     _setup_open_trade(m, 424246)
     m.set_setting("reconciliation_block", {"active": True, "reason": "orderB"})
-    import threading
-    barrier = threading.Barrier(2); out = {}
-    def do_clear():
-        barrier.wait(timeout=10)
-        c = TestClient(m.app, raise_server_exceptions=False)
-        out["r"] = c.post("/admin/reconciliation/clear",
-                          headers={"x-admin-token": "test-token"}).status_code
-    def do_close():
-        barrier.wait(timeout=10)
-        m.sync_closed_position({"trade_id": 424246, "asset": "BTC", "exit_price": 101,
-            "exit_fee": 0.1, "realized_pnl": 0.8, "close_reason": "TP",
-            "closed_at": int(time.time())})
-    t1, t2 = threading.Thread(target=do_clear), threading.Thread(target=do_close)
-    t1.start(); t2.start(); t1.join(30); t2.join(30)
-    assert not t1.is_alive() and not t2.is_alive()
-    assert out["r"] in (200, 409)
+    holder = m.db_connect(); assert m.try_reconciliation_lock(holder)
+    m.sync_closed_position({"trade_id": 424246, "asset": "BTC", "exit_price": 101,
+        "exit_fee": 0.1, "realized_pnl": 0.8, "close_reason": "TP",
+        "closed_at": int(time.time())})
+    assert m._fail_closed["active"] is True
+    with m.db_connect() as conn:
+        pos = conn.execute("SELECT status FROM nexus_paper_positions WHERE trade_id=424246").fetchone()
+    assert pos["status"] == "OPEN"
+    m.release_reconciliation_lock(holder); holder.close()
+    m._fail_closed["active"] = False
+    m.sync_closed_position({"trade_id": 424246, "asset": "BTC", "exit_price": 101,
+        "exit_fee": 0.1, "realized_pnl": 0.8, "close_reason": "TP",
+        "closed_at": int(time.time())})
     _assert_closed_once(m, 424246)
