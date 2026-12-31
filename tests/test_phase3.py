@@ -319,7 +319,7 @@ def test_scanner_cancellation_releases_lock(m, monkeypatch):
 
 def _setup_open_trade(m, tid):
     with m.db_connect() as conn:
-        conn.execute("UPDATE nexus_paper_positions SET status='CLOSED' WHERE asset='BTC' AND status='OPEN'")
+        conn.execute("DELETE FROM nexus_paper_positions WHERE asset='BTC' AND status='OPEN' AND trade_id>=424240")
         conn.execute("INSERT INTO nexus_paper_positions (trade_id,asset,pair,side,signal,entry_price,quantity,stop_loss,take_profit,leverage,margin,risk_amount,entry_fee,status,opened_at) VALUES (%s,'BTC','B-BTC_USDT','LONG','WATCH_LONG',100,1,99,102,1,100,2.5,0.1,'OPEN',NOW()) ON CONFLICT (trade_id) DO UPDATE SET status='OPEN'", (tid,))
         conn.execute("DELETE FROM nexus_ledger WHERE trade_id=%s", (tid,))
 
@@ -395,6 +395,10 @@ def test_clear_first_then_close(m):
         pos = conn.execute("SELECT status FROM nexus_paper_positions WHERE trade_id=424246").fetchone()
         n = conn.execute("SELECT COUNT(*) AS c FROM nexus_ledger WHERE trade_id=424246 AND entry_type='EXIT_PNL'").fetchone()["c"]
     assert pos["status"] == "OPEN" and n == 0
+    # authorized recovery: clear endpoint resets block/fail-closed path
+    c2 = TestClient(m.app, raise_server_exceptions=False)
+    assert c2.post("/admin/reconciliation/clear",
+                   headers={"x-admin-token": "test-token"}).status_code in (200, 409)
     m._fail_closed["active"] = False
     m.sync_closed_position({"trade_id": 424246, "asset": "BTC",
         "exit_price": 101, "exit_fee": 0.1, "realized_pnl": 0.8,

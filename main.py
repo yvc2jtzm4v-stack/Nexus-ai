@@ -2625,7 +2625,9 @@ def _reconciliation_check_conn(conn):
         exits = conn.execute("SELECT COALESCE(SUM(amount),0) AS b FROM nexus_ledger WHERE entry_type='EXIT_PNL'").fetchone()["b"]
         expected = float(start["amount"]) + float(mig) + float(exits)
     drift = expected is None or abs(float(bal) - expected) > 0.000001
-    clean = start is not None and dup == 0 and orphan == 0 and not drift
+    missing = conn.execute("SELECT COUNT(*) AS c FROM nexus_paper_positions p WHERE p.status='CLOSED' AND NOT EXISTS (SELECT 1 FROM nexus_ledger l WHERE l.trade_id=p.trade_id AND l.entry_type='EXIT_PNL')").fetchone()["c"]
+    dup_start = conn.execute("SELECT COUNT(*) AS c FROM nexus_ledger WHERE entry_type='STARTING_BALANCE'").fetchone()["c"]
+    clean = start is not None and dup == 0 and orphan == 0 and not drift and missing == 0 and dup_start == 1
     return clean, {"ledger_balance": float(bal), "duplicates": dup, "orphans": orphan,
                    "starting_balance_present": start is not None}
 
