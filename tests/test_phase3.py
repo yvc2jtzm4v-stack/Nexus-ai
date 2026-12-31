@@ -223,10 +223,19 @@ def test_actual_startup_db_unavailable(m, monkeypatch):
     m._fail_closed["active"] = False
     m.database_ready = True
 
-def test_concurrent_barrier_close_clear(m):
-    import threading
-    barrier = threading.Barrier(2)
-    assert barrier.parties == 2
+def test_startup_load_failure_fail_closed(m, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(m, "init_database",
+                        lambda: setattr(m, "database_ready", True))
+    monkeypatch.setattr(m, "run_v090_migration", lambda: None)
+    def boom(): raise RuntimeError("load failed")
+    monkeypatch.setattr(m, "load_state", boom)
+    m.scanner_task = None; m.monitor_task = None
+    asyncio.run(m.startup())
+    assert m._fail_closed["active"] is True
+    assert m.scanner_task is None and m.monitor_task is None
+    m._fail_closed["active"] = False
+    m.database_ready = True
 
 def test_startup_migration_failure_fail_closed(m, monkeypatch):
     import asyncio
@@ -237,7 +246,9 @@ def test_startup_migration_failure_fail_closed(m, monkeypatch):
     m.scanner_task = None; m.monitor_task = None
     asyncio.run(m.startup())
     assert m.database_ready is False
+    assert m._fail_closed["active"] is True
     assert m.scanner_task is None and m.monitor_task is None
+    m._fail_closed["active"] = False
     m.database_ready = True
 
 def test_scan_exception_releases_lock(m, monkeypatch):

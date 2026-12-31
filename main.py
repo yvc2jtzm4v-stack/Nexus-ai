@@ -311,6 +311,8 @@ async def startup():
         except Exception as exc:
             # Fail safely: paper trading stays disabled on migration error.
             globals()["database_ready"] = False
+            try: set_fail_closed("migration failed")
+            except Exception: pass
             monitor_last_error = ("migration failed: " + str(exc))[:500]
             print("NEXUS MIGRATION ERROR:", monitor_last_error)
 
@@ -329,6 +331,9 @@ async def startup():
             print("NEXUS: Entry scanner started (autopilot default OFF)")
 
         except Exception as exc:
+            globals()["database_ready"] = False
+            try: set_fail_closed("startup load failed")
+            except Exception: pass
             monitor_last_error = str(exc)[:500]
             print("NEXUS STARTUP ERROR:", monitor_last_error)
 
