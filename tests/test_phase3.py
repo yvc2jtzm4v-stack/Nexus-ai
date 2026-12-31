@@ -407,3 +407,56 @@ def test_clear_first_then_close(m):
     _assert_closed_once(m, 424246)
     clean, d = m.reconciliation_check()
     assert clean, d
+
+def test_daily_loss_missing_mark_fail_closed(m):
+    _setup_open_trade(m, 424247)
+    m.paper_state = {"starting_balance": 1000.0, "realized_pnl": 0.0,
+                     "positions": {}, "trades": [], "next_id": 1}
+    assert m.daily_loss_check() is False
+    assert m._fail_closed["active"] is True
+    with m.db_connect() as conn:
+        conn.execute("DELETE FROM nexus_paper_positions WHERE trade_id=424247")
+
+def test_daily_loss_stale_mark_fail_closed(m):
+    _setup_open_trade(m, 424248)
+    m.paper_state = {"starting_balance": 1000.0, "realized_pnl": 0.0,
+        "positions": {"424248": {"mark_price": 101.0,
+                      "mark_updated_at": int(time.time()) - 3600}},
+        "trades": [], "next_id": 1}
+    assert m.daily_loss_check() is False
+    with m.db_connect() as conn:
+        conn.execute("DELETE FROM nexus_paper_positions WHERE trade_id=424248")
+
+def test_close_00_valid_idempotent(m):
+    _setup_open_trade(m, 424249)
+    closed = {"trade_id": 424249, "asset": "BTC", "exit_price": 101,
+              "exit_fee": 0.1, "realized_pnl": 0.8, "close_reason": "TP",
+              "closed_at": int(time.time())}
+    m.sync_closed_position(closed)
+    m.sync_closed_position(closed)  # idempotent retry
+    _assert_closed_once(m, 424249)
+
+def test_multiprocess_lock_exclusion(m):
+    import multiprocessing as mp
+    url = m.DATABASE_URL
+    def worker(q):
+        import psycopg
+        with psycopg.connect(url) as conn:
+            ok = conn.execute("SELECT pg_try_advisory_lock(90210) AS ok").fetchone()[0]
+            q.put(ok)
+            if ok:
+                conn.execute("SELECT pg_advisory_unlock(90210)")
+    holder = m.db_connect(); assert m.try_reconciliation_lock(holder)
+    q = mp.Queue(); p = mp.Process(target=worker, args=(q,))
+    p.start(); result = q.get(timeout=20); p.join(20)
+    assert result is False and not p.is_alive()
+    m.release_reconciliation_lock(holder); holder.close()
+
+def test_zzz_recovery_clear(m):
+    from fastapi.testclient import TestClient
+    with m.db_connect() as conn:
+        conn.execute("DELETE FROM nexus_paper_positions WHERE status='OPEN'")
+    c = TestClient(m.app, raise_server_exceptions=False)
+    r = c.post("/admin/reconciliation/clear", headers={"x-admin-token": "test-token"})
+    assert r.status_code == 200
+    assert m._fail_closed["active"] is False
