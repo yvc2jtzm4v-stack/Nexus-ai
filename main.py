@@ -1608,6 +1608,7 @@ async def refresh_positions():
                 continue
 
             position["mark_price"] = price
+            position["mark_updated_at"] = int(time.time())
 
             gross = paper_pnl(
                 position,
@@ -2338,9 +2339,13 @@ def daily_loss_check():
     unreal = 0.0
     for r in open_rows:
         p = paper_state.get("positions", {}).get(str(r["trade_id"]))
-        mark = float(p.get("mark_price", 0)) if p else 0
-        if mark <= 0:
-            set_fail_closed("missing mark price for open position"); return False
+        try: mark = float(p.get("mark_price", 0)) if p else 0
+        except Exception: mark = 0
+        mark_ts = p.get("mark_updated_at", 0) if p else 0
+        # Freshness policy: mark max age 60s, not future-dated.
+        if (mark <= 0 or mark != mark or abs(mark) == float("inf")
+                or not mark_ts or time.time() - mark_ts > 60 or mark_ts - time.time() > 60):
+            set_fail_closed("missing/stale mark price for open position"); return False
         gross = ((mark - float(r["entry_price"])) * float(r["quantity"])
                  if r["side"] == "LONG" else
                  (float(r["entry_price"]) - mark) * float(r["quantity"]))
@@ -2501,7 +2506,7 @@ async def scan_asset(asset, strategy_provider=None, price_provider=None):
         position = {
             "trade_id": trade_id, "asset": asset, "pair": TEST_PAIRS[asset],
             "side": "LONG" if signal == "WATCH_LONG" else "SHORT",
-            "signal": signal, "entry_price": price, "mark_price": price,
+            "signal": signal, "entry_price": price, "mark_price": price, "mark_updated_at": int(time.time()),
             "stop_loss": stop, "take_profit": target, "quantity": quantity,
             "notional": round(notional, 6), "leverage": AUTOPILOT_LEVERAGE,
             "margin": round(margin, 6), "risk_amount": round(risk_amount, 6),
