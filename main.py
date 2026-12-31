@@ -1515,6 +1515,20 @@ async def refresh_positions():
         if x["last_price"] > 0
     }
 
+    # Latest COMPLETED 5m candle high/low per open pair, for conservative
+    # SL-first gap handling. If candle data is unavailable/invalid, fall
+    # back to last-price-only evaluation (no intrabar order is invented).
+    candle_ranges = {}
+    for pair in {p["pair"] for p in paper_state["positions"].values()}:
+        try:
+            candles = await get_futures_candles(pair, count=2)
+            if candles:
+                last = candles[-1]
+                if last["high"] >= last["low"] > 0:
+                    candle_ranges[pair] = (last["high"], last["low"])
+        except Exception:
+            pass
+
     async with paper_lock:
 
         changed = False
@@ -1550,9 +1564,12 @@ async def refresh_positions():
                 6
             )
 
+            high, low = candle_ranges.get(position["pair"], (None, None))
             closed = evaluate_position_exit(
                 position,
-                price
+                price,
+                candle_high=high,
+                candle_low=low
             )
 
             if closed is not None:

@@ -141,3 +141,21 @@ def test_invalid_timestamp_no_confirmation(m):
         assert r["reason"] == "invalid timestamp"
     assert m.load_confirmation("BTC")["confirmations"] == 0
     assert m.paper_state["positions"] == {}
+
+def test_refresh_positions_monitor_sl_first_gap(m, monkeypatch):
+    # Open LONG in isolated state; last price between levels, but latest
+    # completed candle crossed BOTH SL and TP -> monitor must close SL first.
+    p = pos(); p["trade_id"] = 7; p["mark_price"] = 100.5
+    m.paper_state["positions"] = {"7": p}
+    async def fake_market():
+        return {"markets": [{"pair": "B-BTC_USDT", "last_price": 100.5}]}
+    async def fake_candles(pair, count=2):
+        return [{"time": 1, "open": 100.0, "high": 103.0, "low": 98.0,
+                 "close": 100.5, "volume": 1.0}]
+    monkeypatch.setattr(m, "get_futures_market_data", fake_market)
+    monkeypatch.setattr(m, "get_futures_candles", fake_candles)
+    monkeypatch.setattr(m, "save_state", lambda state: None)
+    monkeypatch.setattr(m, "sync_closed_position", lambda closed: None)
+    run(m.refresh_positions())
+    assert m.paper_state["positions"] == {}
+    assert m.paper_state["trades"][0]["close_reason"] == "STOP_LOSS"
