@@ -519,3 +519,28 @@ def test_multiprocess_concurrent_close(m):
     assert results == ["done", "done"]
     assert all(not p.is_alive() for p in procs)
     _assert_closed_once(m, 424252)
+
+def _mp_clear_worker(url, q):
+    import os, sys
+    os.environ["DATABASE_URL"] = url
+    os.environ["NEXUS_ADMIN_TOKEN"] = "test-token"
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    import main
+    main.DATABASE_URL = url; main.database_ready = True
+    from fastapi.testclient import TestClient
+    c = TestClient(main.app, raise_server_exceptions=False)
+    r = c.post("/admin/reconciliation/clear", headers={"x-admin-token": "test-token"})
+    q.put(r.status_code)
+
+def test_multiprocess_clear_vs_close(m):
+    import multiprocessing as mp
+    _setup_open_trade(m, 424253)
+    q = mp.Queue()
+    p1 = mp.Process(target=_mp_close_worker, args=(m.DATABASE_URL, 424253, q))
+    p2 = mp.Process(target=_mp_clear_worker, args=(m.DATABASE_URL, q))
+    p1.start(); p2.start()
+    results = sorted(str(q.get(timeout=30)) for _ in range(2))
+    p1.join(30); p2.join(30)
+    assert not p1.is_alive() and not p2.is_alive()
+    assert "done" in results
+    _assert_closed_once(m, 424253)
