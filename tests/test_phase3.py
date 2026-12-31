@@ -119,3 +119,82 @@ def test_scanner_skips_when_lock_held(m):
     finally:
         m.release_reconciliation_lock(c); c.close()
         m.set_setting("autopilot_enabled", False)
+
+def test_provider_not_called_under_lock(m):
+    import asyncio
+    m.paper_state = {"starting_balance": 1000.0, "realized_pnl": 0.0,
+                     "positions": {}, "trades": [], "next_id": 1}
+    m.set_setting("autopilot_enabled", True)
+    m.set_setting("reconciliation_block", {"active": False})
+    calls = []
+    async def strat(asset):
+        c = m.db_connect()
+        held = not m.try_reconciliation_lock(c)
+        if not held: m.release_reconciliation_lock(c)
+        c.close(); calls.append(("strat", asset, held))
+        return {"signal": "NO_TRADE", "last_candle_time": int(time.time())}
+    async def price(asset):
+        calls.append(("price", asset, False)); return 100.0
+    r = asyncio.run(m.scan_once(strategy_provider=strat, price_provider=price))
+    assert calls and all(not held for _,_,held in calls)
+    m.set_setting("autopilot_enabled", False)
+
+def test_close_lock_unavailable_fail_closed(m):
+    c = m.db_connect()
+    try:
+        assert m.try_reconciliation_lock(c)
+        m.sync_closed_position({"trade_id": 424242, "asset": "BTC",
+            "exit_price": 1, "exit_fee": 0, "realized_pnl": 0,
+            "close_reason": "TEST", "closed_at": int(time.time())})
+        assert m._fail_closed["active"] is True
+    finally:
+        m.release_reconciliation_lock(c); c.close()
+        m._fail_closed["active"] = False
+
+def test_concurrent_close_vs_clear(m):
+    import threading
+    from fastapi.testclient import TestClient
+    m.set_setting("reconciliation_block", {"active": True, "reason": "race"})
+    results = {}
+    def do_clear():
+        c = TestClient(m.app, raise_server_exceptions=False)
+        results["clear"] = c.post("/admin/reconciliation/clear",
+            headers={"x-admin-token": "test-token"}).status_code
+    def do_close():
+        m.sync_closed_position({"trade_id": 424243, "asset": "BTC",
+            "exit_price": 1, "exit_fee": 0, "realized_pnl": 0,
+            "close_reason": "TEST", "closed_at": int(time.time())})
+        results["close"] = "done"
+    t1, t2 = threading.Thread(target=do_clear), threading.Thread(target=do_close)
+    t1.start(); t2.start(); t1.join(30); t2.join(30)
+    assert results.get("close") == "done"
+    assert results.get("clear") in (200, 409)
+    clean, d = m.reconciliation_check()
+    assert d["duplicates"] == 0
+    m._fail_closed["active"] = False
+
+def test_startup_db_unavailable_fail_closed(m):
+    import asyncio
+    old = m.database_ready
+    m.database_ready = False
+    try:
+        r = asyncio.run(m.scan_once())
+        assert r["reason"] == "database unavailable"
+    finally:
+        m.database_ready = old
+
+def test_lock_release_after_exception(m):
+    c1 = m.db_connect(); c2 = m.db_connect()
+    try:
+        assert m.try_reconciliation_lock(c1)
+        try:
+            with c1.transaction():
+                raise RuntimeError("simulated")
+        except RuntimeError:
+            pass
+        finally:
+            m.release_reconciliation_lock(c1)
+        assert m.try_reconciliation_lock(c2) is True
+        m.release_reconciliation_lock(c2)
+    finally:
+        c1.close(); c2.close()
