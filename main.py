@@ -300,6 +300,9 @@ async def startup():
     global paper_state, monitor_task, scanner_task, monitor_last_error
 
     await asyncio.to_thread(init_database)
+    if not database_ready:
+        try: set_fail_closed("startup DB unavailable")
+        except Exception: pass
 
     if database_ready:
         try:

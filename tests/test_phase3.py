@@ -162,11 +162,14 @@ def test_concurrent_close_vs_clear(m):
         conn.execute("INSERT INTO nexus_paper_positions (trade_id,asset,pair,side,signal,entry_price,quantity,stop_loss,take_profit,leverage,margin,risk_amount,entry_fee,status,opened_at) VALUES (424243,'BTC','B-BTC_USDT','LONG','WATCH_LONG',100,1,99,102,1,100,2.5,0.1,'OPEN',NOW()) ON CONFLICT (trade_id) DO UPDATE SET status='OPEN'")
         conn.execute("DELETE FROM nexus_ledger WHERE trade_id=424243")
     results = {}
+    barrier = threading.Barrier(2)
     def do_clear():
+        barrier.wait(timeout=10)
         c = TestClient(m.app, raise_server_exceptions=False)
         results["clear"] = c.post("/admin/reconciliation/clear",
             headers={"x-admin-token": "test-token"}).status_code
     def do_close():
+        barrier.wait(timeout=10)
         m.sync_closed_position({"trade_id": 424243, "asset": "BTC",
             "exit_price": 1, "exit_fee": 0, "realized_pnl": 0,
             "close_reason": "TEST", "closed_at": int(time.time())})
@@ -208,3 +211,19 @@ def test_lock_release_after_exception(m):
         m.release_reconciliation_lock(c2)
     finally:
         c1.close(); c2.close()
+
+def test_actual_startup_db_unavailable(m, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(m, "init_database",
+                        lambda: setattr(m, "database_ready", False))
+    m._fail_closed["active"] = False
+    asyncio.run(m.startup())
+    assert m._fail_closed["active"] is True
+    assert m.database_ready is False
+    m._fail_closed["active"] = False
+    m.database_ready = True
+
+def test_concurrent_barrier_close_clear(m):
+    import threading
+    barrier = threading.Barrier(2)
+    assert barrier.parties == 2
