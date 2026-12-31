@@ -294,24 +294,61 @@ def test_scanner_cancellation_releases_lock(m, monkeypatch):
     m.set_setting("reconciliation_block", {"active": False})
     m.paper_state = {"starting_balance": 1000.0, "realized_pnl": 0.0,
                      "positions": {}, "trades": [], "next_id": 1}
-    started = asyncio.Event()
-    async def slow_daily():
-        started.set()
-        await asyncio.sleep(30)
-        return True
-    # daily_loss_check is sync; patch _scan_once_locked inner via scan_asset
     async def strat(asset):
         return {"signal": "NO_TRADE", "last_candle_time": int(time.time())}
     async def price(asset): return 100.0
-    orig = m.daily_loss_check
-    def blocking_daily():
-        raise asyncio.CancelledError()
-    monkeypatch.setattr(m, "daily_loss_check", blocking_daily)
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(m.scan_once(strategy_provider=strat, price_provider=price))
+    started = asyncio.Event()
+    async def slow_scan(asset, sp=None, pp=None):
+        started.set()
+        await asyncio.sleep(30)
+    monkeypatch.setattr(m, "scan_asset", slow_scan)
+    async def run_cancel():
+        task = asyncio.create_task(
+            m.scan_once(strategy_provider=strat, price_provider=price))
+        await asyncio.wait_for(started.wait(), timeout=10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    asyncio.run(run_cancel())
     c = m.db_connect()
     try:
         assert m.try_reconciliation_lock(c) is True
         m.release_reconciliation_lock(c)
     finally:
         c.close(); m.set_setting("autopilot_enabled", False)
+
+def _setup_open_trade(m, tid):
+    with m.db_connect() as conn:
+        conn.execute("UPDATE nexus_paper_positions SET status='CLOSED' WHERE asset='BTC' AND status='OPEN'")
+        conn.execute("INSERT INTO nexus_paper_positions (trade_id,asset,pair,side,signal,entry_price,quantity,stop_loss,take_profit,leverage,margin,risk_amount,entry_fee,status,opened_at) VALUES (%s,'BTC','B-BTC_USDT','LONG','WATCH_LONG',100,1,99,102,1,100,2.5,0.1,'OPEN',NOW()) ON CONFLICT (trade_id) DO UPDATE SET status='OPEN'", (tid,))
+        conn.execute("DELETE FROM nexus_ledger WHERE trade_id=%s", (tid,))
+
+def _assert_closed_once(m, tid):
+    with m.db_connect() as conn:
+        pos = conn.execute("SELECT status FROM nexus_paper_positions WHERE trade_id=%s", (tid,)).fetchone()
+        n = conn.execute("SELECT COUNT(*) AS c FROM nexus_ledger WHERE trade_id=%s AND entry_type='EXIT_PNL'", (tid,)).fetchone()["c"]
+    assert pos["status"] == "CLOSED" and n == 1
+
+def test_close_first_then_clear(m):
+    from fastapi.testclient import TestClient
+    _setup_open_trade(m, 424245)
+    m.set_setting("reconciliation_block", {"active": True, "reason": "orderA"})
+    m.sync_closed_position({"trade_id": 424245, "asset": "BTC", "exit_price": 101,
+        "exit_fee": 0.1, "realized_pnl": 0.8, "close_reason": "TP",
+        "closed_at": int(time.time())})
+    c = TestClient(m.app, raise_server_exceptions=False)
+    r = c.post("/admin/reconciliation/clear", headers={"x-admin-token": "test-token"})
+    assert r.status_code in (200, 409)
+    _assert_closed_once(m, 424245)
+
+def test_clear_first_then_close(m):
+    from fastapi.testclient import TestClient
+    _setup_open_trade(m, 424246)
+    m.set_setting("reconciliation_block", {"active": True, "reason": "orderB"})
+    c = TestClient(m.app, raise_server_exceptions=False)
+    r = c.post("/admin/reconciliation/clear", headers={"x-admin-token": "test-token"})
+    assert r.status_code in (200, 409)
+    m.sync_closed_position({"trade_id": 424246, "asset": "BTC", "exit_price": 101,
+        "exit_fee": 0.1, "realized_pnl": 0.8, "close_reason": "TP",
+        "closed_at": int(time.time())})
+    _assert_closed_once(m, 424246)
