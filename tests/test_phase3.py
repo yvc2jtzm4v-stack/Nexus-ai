@@ -495,3 +495,27 @@ def test_zzzz_final_recovery(m):
     r = c.post("/admin/reconciliation/clear", headers={"x-admin-token": "test-token"})
     assert r.status_code == 200, r.text
     assert m._fail_closed["active"] is False
+
+def _mp_close_worker(url, tid, q):
+    import os, sys
+    os.environ["DATABASE_URL"] = url
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    import main
+    main.DATABASE_URL = url; main.database_ready = True
+    main.sync_closed_position({"trade_id": tid, "asset": "BTC",
+        "exit_price": 101, "exit_fee": 0.1, "realized_pnl": 0.8,
+        "close_reason": "TP", "closed_at": int(time.time())})
+    q.put("done")
+
+def test_multiprocess_concurrent_close(m):
+    import multiprocessing as mp
+    _setup_open_trade(m, 424252)
+    q = mp.Queue()
+    procs = [mp.Process(target=_mp_close_worker, args=(m.DATABASE_URL, 424252, q))
+             for _ in range(2)]
+    for p in procs: p.start()
+    results = [q.get(timeout=30) for _ in procs]
+    for p in procs: p.join(30)
+    assert results == ["done", "done"]
+    assert all(not p.is_alive() for p in procs)
+    _assert_closed_once(m, 424252)
