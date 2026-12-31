@@ -270,3 +270,48 @@ def test_scan_exception_releases_lock(m, monkeypatch):
         m.release_reconciliation_lock(c)
     finally:
         c.close(); m.set_setting("autopilot_enabled", False)
+
+def test_close_writer_exception_cleanup(m):
+    with m.db_connect() as conn:
+        conn.execute("INSERT INTO nexus_paper_positions (trade_id,asset,pair,side,signal,entry_price,quantity,stop_loss,take_profit,leverage,margin,risk_amount,entry_fee,status,opened_at) VALUES (424244,'BTC','B-BTC_USDT','LONG','WATCH_LONG',100,1,99,102,1,100,2.5,0.1,'OPEN',NOW()) ON CONFLICT (trade_id) DO UPDATE SET status='OPEN'")
+        conn.execute("DELETE FROM nexus_ledger WHERE trade_id=424244")
+    m.sync_closed_position({"trade_id": 424244, "asset": "BTC",
+        "exit_price": "not-a-number", "exit_fee": 0, "realized_pnl": 0,
+        "close_reason": "TEST", "closed_at": int(time.time())})
+    with m.db_connect() as conn:
+        pos = conn.execute("SELECT status FROM nexus_paper_positions WHERE trade_id=424244").fetchone()
+        n = conn.execute("SELECT COUNT(*) AS c FROM nexus_ledger WHERE trade_id=424244").fetchone()["c"]
+    assert pos["status"] == "OPEN" and n == 0
+    c = m.db_connect()
+    try:
+        assert m.try_reconciliation_lock(c) is True
+        m.release_reconciliation_lock(c)
+    finally: c.close()
+
+def test_scanner_cancellation_releases_lock(m, monkeypatch):
+    import asyncio
+    m.set_setting("autopilot_enabled", True)
+    m.set_setting("reconciliation_block", {"active": False})
+    m.paper_state = {"starting_balance": 1000.0, "realized_pnl": 0.0,
+                     "positions": {}, "trades": [], "next_id": 1}
+    started = asyncio.Event()
+    async def slow_daily():
+        started.set()
+        await asyncio.sleep(30)
+        return True
+    # daily_loss_check is sync; patch _scan_once_locked inner via scan_asset
+    async def strat(asset):
+        return {"signal": "NO_TRADE", "last_candle_time": int(time.time())}
+    async def price(asset): return 100.0
+    orig = m.daily_loss_check
+    def blocking_daily():
+        raise asyncio.CancelledError()
+    monkeypatch.setattr(m, "daily_loss_check", blocking_daily)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(m.scan_once(strategy_provider=strat, price_provider=price))
+    c = m.db_connect()
+    try:
+        assert m.try_reconciliation_lock(c) is True
+        m.release_reconciliation_lock(c)
+    finally:
+        c.close(); m.set_setting("autopilot_enabled", False)
