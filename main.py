@@ -33,8 +33,8 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 TIMEOUT = httpx.Timeout(20.0, connect=5.0)
 
 STARTING_BALANCE = 1000.0
-MAX_RISK_PERCENT = 1.0
-MAX_LEVERAGE = 3
+MAX_RISK_PERCENT = 0.25
+MAX_LEVERAGE = 1
 FEE_RATE = 0.0005
 
 MONITOR_INTERVAL_SECONDS = 10
@@ -1342,13 +1342,13 @@ class PaperOpenRequest(BaseModel):
     risk_percent: float = Field(
         default=0.25,
         gt=0,
-        le=1.0
+        le=MAX_RISK_PERCENT
     )
 
     leverage: int = Field(
         default=1,
         ge=1,
-        le=3
+        le=MAX_LEVERAGE
     )
 
 
