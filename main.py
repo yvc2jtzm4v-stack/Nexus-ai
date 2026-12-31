@@ -13,6 +13,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from fastapi.responses import JSONResponse
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -52,7 +53,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[o.strip() for o in os.getenv("NEXUS_CORS_ORIGINS","").split(",") if o.strip()],
     allow_credentials=False,
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
@@ -192,8 +193,46 @@ def require_admin(request: Request):
         )
     provided = request.headers.get("x-admin-token", "")
     if not provided or not hmac.compare_digest(provided, configured):
+        audit_auth(request, "denied")
         raise HTTPException(status_code=401, detail="Invalid or missing admin token.")
+    audit_auth(request, "allowed")
 
+
+import hashlib as _hashlib
+_rate_buckets = {}
+def _client_ip(request):
+    if os.getenv("NEXUS_TRUST_PROXY","") == "1":
+        xff = request.headers.get("x-forwarded-for","")
+        if xff:
+            return xff.split(",")[-1].strip()
+    return request.client.host if request.client else "unknown"
+def _ip_hash(ip):
+    key = os.getenv("NEXUS_IP_HASH_KEY", os.getenv("NEXUS_ADMIN_TOKEN","x"))
+    return hmac.new(key.encode(), ip.encode(), _hashlib.sha256).hexdigest()[:32]
+def _rate_ok(bucket, ip, limit):
+    now = time.time(); key = (bucket, ip)
+    hits = [t for t in _rate_buckets.get(key, []) if now - t < 60]
+    if len(hits) >= limit:
+        _rate_buckets[key] = hits; return False
+    hits.append(now); _rate_buckets[key] = hits; return True
+def audit_auth(request, result):
+    if not database_ready: return
+    try:
+        with db_connect() as conn:
+            conn.execute("INSERT INTO nexus_auth_audit (endpoint,result,client_ip_hash) VALUES (%s,%s,%s)",
+                         (request.url.path, result, _ip_hash(_client_ip(request))))
+    except Exception: pass
+@app.middleware("http")
+async def rate_limit_middleware(request, call_next):
+    if request.url.path == "/health":
+        return await call_next(request)
+    ip = _client_ip(request)
+    if request.method == "POST":
+        if not _rate_ok("admin", ip, 30):
+            return JSONResponse({"detail":"rate limited"}, status_code=429, headers={"Retry-After":"60"})
+    elif not _rate_ok("public", ip, 120):
+        return JSONResponse({"detail":"rate limited"}, status_code=429, headers={"Retry-After":"60"})
+    return await call_next(request)
 
 # =========================================================
 # v0.9.0 DATABASE MIGRATION
@@ -215,6 +254,13 @@ def run_v090_migration():
     with db_connect() as conn:
         with conn.transaction():
             conn.execute("\n".join(lines))
+    p2 = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                      "migrations", "002_phase3.sql")
+    if os.path.exists(p2):
+        with open(p2, encoding="utf-8") as fh: script2 = fh.read()
+        with db_connect() as conn:
+            with conn.transaction():
+                conn.execute(script2)
 
 
 def get_setting(key: str, default=None):
@@ -2225,20 +2271,18 @@ def sync_closed_position(closed):
                     (closed["exit_price"], closed["exit_fee"],
                      closed["realized_pnl"], closed["close_reason"],
                      closed["closed_at"], closed["trade_id"]))
-                exists = conn.execute(
-                    "SELECT 1 FROM nexus_ledger WHERE trade_id=%s "
-                    "AND entry_type='EXIT_PNL'", (closed["trade_id"],)).fetchone()
-                if not exists:
-                    balance = conn.execute(
-                        "SELECT COALESCE(SUM(amount),0) AS b FROM nexus_ledger"
-                    ).fetchone()["b"]
-                    # realized_pnl is net of entry+exit fees: record once.
-                    conn.execute(
-                        "INSERT INTO nexus_ledger (trade_id, entry_type, "
-                        "amount, balance_after, note) VALUES (%s,'EXIT_PNL',%s,%s,%s)",
-                        (closed["trade_id"], closed["realized_pnl"],
-                         float(balance) + float(closed["realized_pnl"]),
-                         "Paper close, net of fees: " + str(closed["close_reason"])))
+                balance = conn.execute(
+                    "SELECT COALESCE(SUM(amount),0) AS b FROM nexus_ledger"
+                ).fetchone()["b"]
+                cur = conn.execute(
+                    "INSERT INTO nexus_ledger (trade_id, entry_type, "
+                    "amount, balance_after, note) VALUES (%s,'EXIT_PNL',%s,%s,%s) "
+                    "ON CONFLICT (trade_id) WHERE entry_type='EXIT_PNL' DO NOTHING",
+                    (closed["trade_id"], closed["realized_pnl"],
+                     float(balance) + float(closed["realized_pnl"]),
+                     "Paper close, net of fees: " + str(closed["close_reason"])))
+                if cur.rowcount == 0:
+                    raise RuntimeError("INTEGRITY_MISMATCH: EXIT_PNL exists")
         reset_confirmation(closed["asset"])
     except Exception as exc:
         print("NEXUS SYNC CLOSE ERROR:", str(exc)[:300])
@@ -2399,6 +2443,7 @@ async def scan_asset(asset, strategy_provider=None, price_provider=None):
             return {"asset": asset, "action": "SKIP", "reason": "insufficient balance"}
 
         trade_id = paper_state["next_id"]
+        entry_key = f"{asset}:{'LONG' if signal=='WATCH_LONG' else 'SHORT'}:{int(candle_time)}"
         position = {
             "trade_id": trade_id, "asset": asset, "pair": TEST_PAIRS[asset],
             "side": "LONG" if signal == "WATCH_LONG" else "SHORT",
@@ -2414,18 +2459,27 @@ async def scan_asset(asset, strategy_provider=None, price_provider=None):
         try:
             with db_connect() as conn:
                 with conn.transaction():
-                    conn.execute(
+                    row = conn.execute(
+                        "SELECT nextval('nexus_trade_id_seq') AS tid").fetchone()
+                    trade_id = int(row["tid"]); position["trade_id"] = trade_id
+                    cur = conn.execute(
                         "INSERT INTO nexus_paper_positions (trade_id, asset, "
                         "pair, side, signal, entry_price, quantity, stop_loss, "
                         "take_profit, leverage, margin, risk_amount, entry_fee, "
-                        "status, strategy_reason, opened_at) VALUES "
+                        "status, strategy_reason, opened_at, entry_key, "
+                        "entry_candle_time) VALUES "
                         "(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'OPEN',%s,"
-                        "to_timestamp(%s))",
+                        "to_timestamp(%s),%s,to_timestamp(%s)) "
+                        "ON CONFLICT (entry_key) WHERE entry_key IS NOT NULL "
+                        "DO NOTHING",
                         (trade_id, asset, position["pair"], position["side"],
                          signal, price, quantity, stop, target,
                          AUTOPILOT_LEVERAGE, position["margin"],
                          position["risk_amount"], position["entry_fee"],
-                         position["strategy_reason"], position["opened_at"]))
+                         position["strategy_reason"], position["opened_at"],
+                         entry_key, int(candle_time)))
+                    if cur.rowcount == 0:
+                        raise RuntimeError("duplicate_entry")
         except Exception as exc:
             log_scan(asset, price, signal, count, "SKIP",
                      f"db duplicate/protection: {exc}"[:300])
@@ -2447,6 +2501,9 @@ async def scan_once(strategy_provider=None, price_provider=None):
         return {"action": "SKIP", "reason": "database unavailable"}
     if not bool(get_setting("autopilot_enabled", False)):
         return {"action": "SKIP", "reason": "autopilot OFF"}
+    block = get_setting("reconciliation_block", {}) or {}
+    if isinstance(block, dict) and block.get("active"):
+        return {"action": "SKIP", "reason": "reconciliation block active"}
     async with scanner_lock:
         if not daily_loss_check():
             log_scan("BTC", None, None, None, "DAILY_LOSS_STOP",
@@ -2479,3 +2536,26 @@ async def scanner_loop(interval_seconds=60, max_iterations=None):
         if max_iterations is not None and iterations >= max_iterations:
             return
         await asyncio.sleep(interval_seconds)
+
+
+def reconciliation_check():
+    """Read-only drift check vs authoritative tables. Returns (clean, details)."""
+    with db_connect() as conn:
+        bal = conn.execute("SELECT COALESCE(SUM(amount),0) AS b FROM nexus_ledger").fetchone()["b"]
+        start = conn.execute("SELECT amount FROM nexus_ledger WHERE entry_type='STARTING_BALANCE'").fetchone()
+        dup = conn.execute("SELECT COUNT(*) AS c FROM (SELECT trade_id FROM nexus_ledger WHERE entry_type='EXIT_PNL' GROUP BY trade_id HAVING COUNT(*)>1) d").fetchone()["c"]
+        orphan = conn.execute("SELECT COUNT(*) AS c FROM nexus_ledger l LEFT JOIN nexus_paper_positions p ON p.trade_id=l.trade_id WHERE l.entry_type='EXIT_PNL' AND p.trade_id IS NULL").fetchone()["c"]
+    clean = start is not None and dup == 0 and orphan == 0
+    return clean, {"ledger_balance": float(bal), "duplicates": dup, "orphans": orphan,
+                   "starting_balance_present": start is not None}
+
+@app.post("/admin/reconciliation/clear", dependencies=[Depends(require_admin)])
+async def clear_reconciliation_block(request: Request):
+    clean, details = reconciliation_check()
+    if not clean:
+        audit_auth(request, "clear_rejected_drift")
+        raise HTTPException(status_code=409, detail={"drift": details})
+    set_setting("reconciliation_block", {"active": False,
+                "reviewed_at": int(time.time()), "reviewed_by": "admin"})
+    audit_auth(request, "clear_allowed")
+    return {"cleared": True, "details": details}
