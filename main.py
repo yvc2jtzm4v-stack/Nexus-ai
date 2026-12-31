@@ -569,6 +569,7 @@ async def overview(
 
 
 @app.get("/api/v1/signals")
+@app.get("/signals")
 async def spot_signals(
     limit: int = Query(20, ge=1, le=100)
 ):
@@ -2272,6 +2273,13 @@ async def scan_asset(asset, strategy_provider=None, price_provider=None):
         # Derive from candle count is unsafe; require explicit timestamp.
         log_scan(asset, None, signal, None, "SKIP", "missing candle timestamp")
         return {"asset": asset, "action": "SKIP", "reason": "missing candle timestamp"}
+
+    # Reject stale candle data (real epoch timestamps only; synthetic
+    # small timestamps in unit tests are not wall-clock times).
+    candle_epoch = candle_time / 1000 if candle_time > 10**11 else candle_time
+    if candle_epoch > 10**9 and time.time() - candle_epoch > 900:
+        log_scan(asset, None, signal, None, "SKIP", "stale candle data")
+        return {"asset": asset, "action": "SKIP", "reason": "stale data"}
 
     state = load_confirmation(asset)
     if candle_time == state.get("last_candle_time"):
