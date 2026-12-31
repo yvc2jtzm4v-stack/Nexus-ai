@@ -194,3 +194,13 @@ def test_monitor_fresh_candle_sl_first(m, monkeypatch):
     _monitor_case(m, monkeypatch, [{"time": fresh_ms, "high": 103.0, "low": 98.0}])
     assert m.paper_state["positions"] == {}
     assert m.paper_state["trades"][0]["close_reason"] == "STOP_LOSS"
+
+def test_monitor_bool_high_fallback(m, monkeypatch):
+    fresh_ms = int(time.time()) * 1000
+    _monitor_case(m, monkeypatch, [{"time": fresh_ms, "high": True, "low": 98.0}])
+    assert "7" in m.paper_state["positions"]
+
+def test_monitor_bool_low_fallback(m, monkeypatch):
+    fresh_ms = int(time.time()) * 1000
+    _monitor_case(m, monkeypatch, [{"time": fresh_ms, "high": 103.0, "low": False}])
+    assert "7" in m.paper_state["positions"]

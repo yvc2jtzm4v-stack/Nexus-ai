@@ -1527,8 +1527,8 @@ async def refresh_positions():
                 high, low = last.get("high"), last.get("low")
                 valid = (
                     normalize_candle_epoch(last.get("time")) is not None
-                    and isinstance(high, (int, float))
-                    and isinstance(low, (int, float))
+                    and isinstance(high, (int, float)) and not isinstance(high, bool)
+                    and isinstance(low, (int, float)) and not isinstance(low, bool)
                     and high == high and low == low  # not NaN
                     and abs(high) != float("inf") and abs(low) != float("inf")
                     and high >= low > 0
