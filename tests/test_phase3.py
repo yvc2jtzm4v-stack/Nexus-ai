@@ -134,7 +134,10 @@ def test_provider_not_called_under_lock(m):
         c.close(); calls.append(("strat", asset, held))
         return {"signal": "NO_TRADE", "last_candle_time": int(time.time())}
     async def price(asset):
-        calls.append(("price", asset, False)); return 100.0
+        c = m.db_connect()
+        held = not m.try_reconciliation_lock(c)
+        if not held: m.release_reconciliation_lock(c)
+        c.close(); calls.append(("price", asset, held)); return 100.0
     r = asyncio.run(m.scan_once(strategy_provider=strat, price_provider=price))
     assert calls and all(not held for _,_,held in calls)
     m.set_setting("autopilot_enabled", False)
@@ -155,6 +158,9 @@ def test_concurrent_close_vs_clear(m):
     import threading
     from fastapi.testclient import TestClient
     m.set_setting("reconciliation_block", {"active": True, "reason": "race"})
+    with m.db_connect() as conn:
+        conn.execute("INSERT INTO nexus_paper_positions (trade_id,asset,pair,side,signal,entry_price,quantity,stop_loss,take_profit,leverage,margin,risk_amount,entry_fee,status,opened_at) VALUES (424243,'BTC','B-BTC_USDT','LONG','WATCH_LONG',100,1,99,102,1,100,2.5,0.1,'OPEN',NOW()) ON CONFLICT (trade_id) DO UPDATE SET status='OPEN'")
+        conn.execute("DELETE FROM nexus_ledger WHERE trade_id=424243")
     results = {}
     def do_clear():
         c = TestClient(m.app, raise_server_exceptions=False)
@@ -170,7 +176,11 @@ def test_concurrent_close_vs_clear(m):
     assert results.get("close") == "done"
     assert results.get("clear") in (200, 409)
     clean, d = m.reconciliation_check()
-    assert d["duplicates"] == 0
+    assert d["duplicates"] == 0 and d["orphans"] == 0
+    with m.db_connect() as conn:
+        pos = conn.execute("SELECT status FROM nexus_paper_positions WHERE trade_id=424243").fetchone()
+        n = conn.execute("SELECT COUNT(*) AS c FROM nexus_ledger WHERE trade_id=424243 AND entry_type='EXIT_PNL'").fetchone()["c"]
+    assert pos["status"] == "CLOSED" and n == 1
     m._fail_closed["active"] = False
 
 def test_startup_db_unavailable_fail_closed(m):
