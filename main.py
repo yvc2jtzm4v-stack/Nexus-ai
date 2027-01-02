@@ -6,6 +6,7 @@ import time
 import math
 import asyncio
 import statistics
+import threading
 from typing import Any
 
 import httpx
@@ -69,6 +70,27 @@ scanner_last_scan: int | None = None
 scanner_last_error: str | None = None
 monitor_running = False
 monitor_last_check: int | None = None
+runtime_status = {"process_started_at": int(time.time()), "restart_count": 0,
+                  "last_scan_at": None, "last_reconciliation_at": None,
+                  "last_monitor_at": None,
+                  "scanner_running": False, "monitor_running": False}
+
+def _env_positive_int(name, default):
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+HEARTBEAT_STALE_SECONDS = _env_positive_int("NEXUS_HEARTBEAT_STALE_SECONDS", 180)
+# Monitor ticks every 10s; persisting every tick would be needless DB writes.
+HEARTBEAT_PERSIST_MIN_INTERVAL_SECONDS = _env_positive_int(
+    "NEXUS_HEARTBEAT_PERSIST_MIN_INTERVAL_SECONDS", 30)
+
+def heartbeat_stale(ts):
+    if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+        return True
+    return int(time.time()) - ts > HEARTBEAT_STALE_SECONDS
 monitor_last_error: str | None = None
 
 DEFAULT_STATE = {
@@ -292,6 +314,72 @@ def set_setting(key: str, value):
 
 
 # =========================================================
+# PERSISTENT HEARTBEAT / RUNTIME VISIBILITY (Phase 5 Step 2)
+# Stored as one JSONB row in nexus_settings. Timestamps are epoch
+# seconds and move only after the corresponding operation succeeds.
+# =========================================================
+
+HEARTBEAT_SETTING_KEY = "runtime_heartbeat"
+_heartbeat_lock = threading.Lock()
+_heartbeat_last_persisted_at = 0.0
+
+
+def _valid_epoch(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = int(value)
+    return value if value > 0 else None
+
+
+def persist_runtime_status(force=False):
+    """Best-effort heartbeat write; never breaks scanner/monitor loops.
+
+    Throttled so the 10s monitor tick does not write to Neon every tick.
+    Returns True only when a write actually happened.
+    """
+    global _heartbeat_last_persisted_at
+    if not database_ready:
+        return False
+    with _heartbeat_lock:
+        now = time.time()
+        if (not force and now - _heartbeat_last_persisted_at
+                < HEARTBEAT_PERSIST_MIN_INTERVAL_SECONDS):
+            return False
+        try:
+            set_setting(HEARTBEAT_SETTING_KEY, dict(runtime_status))
+        except Exception as exc:
+            print("NEXUS HEARTBEAT PERSIST ERROR:", str(exc)[:300])
+            return False
+        _heartbeat_last_persisted_at = now
+        return True
+
+
+def init_runtime_status():
+    """Startup recovery: count this start, keep historical timestamps,
+    but never report the previous process's tasks as running."""
+    previous = get_setting(HEARTBEAT_SETTING_KEY, {}) or {}
+    if not isinstance(previous, dict):
+        previous = {}
+    previous_restarts = previous.get("restart_count")
+    if isinstance(previous_restarts, bool) or not isinstance(
+            previous_restarts, (int, float)) or previous_restarts < 0:
+        previous_restarts = 0
+    runtime_status.update({
+        "process_started_at": int(time.time()),
+        # First recorded start is 0; every later start is a restart.
+        "restart_count": int(previous_restarts) + (1 if previous else 0),
+        "last_scan_at": _valid_epoch(previous.get("last_scan_at")),
+        "last_reconciliation_at": _valid_epoch(
+            previous.get("last_reconciliation_at")),
+        "last_monitor_at": _valid_epoch(previous.get("last_monitor_at")),
+        "scanner_running": False,
+        "monitor_running": False,
+    })
+    persist_runtime_status(force=True)
+    return dict(runtime_status)
+
+
+# =========================================================
 # STARTUP / SHUTDOWN / BACKGROUND MONITOR
 # =========================================================
 
@@ -320,6 +408,8 @@ async def startup():
         try:
             paper_state = await asyncio.to_thread(load_state)
             print("NEXUS: Neon state restored")
+
+            await asyncio.to_thread(init_runtime_status)
 
             monitor_task = asyncio.create_task(
                 paper_monitor_loop()
@@ -360,6 +450,10 @@ async def shutdown():
 
         monitor_task = None
 
+    runtime_status["scanner_running"] = False
+    runtime_status["monitor_running"] = False
+    await asyncio.to_thread(persist_runtime_status, True)
+
 
 async def paper_monitor_loop():
     global monitor_running
@@ -367,6 +461,7 @@ async def paper_monitor_loop():
     global monitor_last_error
 
     monitor_running = True
+    runtime_status["monitor_running"] = True
     print("NEXUS MONITOR: RUNNING")
 
     try:
@@ -375,14 +470,17 @@ async def paper_monitor_loop():
                 if database_ready:
                     await refresh_positions()
 
-                monitor_last_check = int(time.time())
-                monitor_last_error = None
+                    # Heartbeat moves only after a successful cycle;
+                    # a failed cycle must not look alive-and-well.
+                    monitor_last_check = int(time.time())
+                    runtime_status["last_monitor_at"] = monitor_last_check
+                    monitor_last_error = None
+                    await asyncio.to_thread(persist_runtime_status)
 
             except asyncio.CancelledError:
                 raise
 
             except Exception as exc:
-                monitor_last_check = int(time.time())
                 monitor_last_error = str(exc)[:500]
 
                 print(
@@ -396,6 +494,7 @@ async def paper_monitor_loop():
 
     finally:
         monitor_running = False
+        runtime_status["monitor_running"] = False
         print("NEXUS MONITOR: STOPPED")
 
 
@@ -498,7 +597,11 @@ async def system_status():
             "enabled": database_ready,
             "running": monitor_running,
             "interval_seconds": MONITOR_INTERVAL_SECONDS,
-            "last_check": monitor_last_check,
+            "last_check": monitor_last_check, "runtime": {**runtime_status,
+            "scanner_stale": heartbeat_stale(runtime_status["last_scan_at"]),
+            "monitor_stale": heartbeat_stale(
+                runtime_status.get("last_monitor_at") or monitor_last_check),
+            "heartbeat_stale_seconds": HEARTBEAT_STALE_SECONDS},
             "last_error": monitor_last_error,
             "note": (
                 "Monitor runs while the Render service "
@@ -2614,17 +2717,25 @@ async def _scan_once_locked(strategy_provider=None, price_provider=None):
 
 async def scanner_loop(interval_seconds=60, max_iterations=None):
     iterations = 0
-    while True:
-        try:
-            await scan_once()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            print("NEXUS SCANNER ERROR:", str(exc)[:300])
-        iterations += 1
-        if max_iterations is not None and iterations >= max_iterations:
-            return
-        await asyncio.sleep(interval_seconds)
+    runtime_status["scanner_running"] = True
+    try:
+        while True:
+            try:
+                await scan_once()
+                # Completed cycle (including autopilot-OFF skip) proves
+                # the scanner task is progressing; an exception does not.
+                runtime_status["last_scan_at"] = int(time.time())
+                await asyncio.to_thread(persist_runtime_status)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print("NEXUS SCANNER ERROR:", str(exc)[:300])
+            iterations += 1
+            if max_iterations is not None and iterations >= max_iterations:
+                return
+            await asyncio.sleep(interval_seconds)
+    finally:
+        runtime_status["scanner_running"] = False
 
 
 RECONCILIATION_LOCK_KEY = 90210
@@ -2641,9 +2752,15 @@ def release_reconciliation_lock(conn):
 def reconciliation_check(conn=None):
     """Read-only drift check vs authoritative tables. Returns (clean, details)."""
     if conn is not None:
-        return _reconciliation_check_conn(conn)
-    with db_connect() as conn:
-        return _reconciliation_check_conn(conn)
+        result = _reconciliation_check_conn(conn)
+    else:
+        with db_connect() as conn:
+            result = _reconciliation_check_conn(conn)
+    # Timestamp records that a check completed, clean or not; a check
+    # that raises never reaches here and must not move the heartbeat.
+    runtime_status["last_reconciliation_at"] = int(time.time())
+    persist_runtime_status()
+    return result
 
 def _reconciliation_check_conn(conn):
     if True:

@@ -544,3 +544,226 @@ def test_multiprocess_clear_vs_close(m):
     assert not p1.is_alive() and not p2.is_alive()
     assert "done" in results
     _assert_closed_once(m, 424253)
+
+def test_heartbeat_stale_detection(m):
+    now = int(time.time())
+    assert m.heartbeat_stale(None) is True
+    assert m.heartbeat_stale("not-a-time") is True
+    assert m.heartbeat_stale(now) is False
+    assert m.heartbeat_stale(now - (m.HEARTBEAT_STALE_SECONDS - 5)) is False
+    assert m.heartbeat_stale(now - (m.HEARTBEAT_STALE_SECONDS + 5)) is True
+    assert "process_started_at" in m.runtime_status
+
+
+def test_heartbeat_persists_and_restart_recovers(m):
+    # Simulate a previous process that died with tasks marked running.
+    m.set_setting(m.HEARTBEAT_SETTING_KEY, {
+        "process_started_at": 111, "restart_count": 2,
+        "last_scan_at": 222, "last_reconciliation_at": 333,
+        "last_monitor_at": 444,
+        "scanner_running": True, "monitor_running": True})
+    status = m.init_runtime_status()
+    assert status["restart_count"] == 3
+    assert status["process_started_at"] > 444
+    # Historical timestamps survive; old process is not reported running.
+    assert status["last_scan_at"] == 222
+    assert status["last_reconciliation_at"] == 333
+    assert status["scanner_running"] is False
+    assert status["monitor_running"] is False
+    # And the recovered state is what Neon holds.
+    stored = m.get_setting(m.HEARTBEAT_SETTING_KEY)
+    assert stored["restart_count"] == 3
+    assert stored["scanner_running"] is False
+
+
+def test_heartbeat_persist_throttle_and_db_unavailable(m):
+    assert m.persist_runtime_status(force=True) is True
+    # Immediate non-forced write is throttled (no DB write every tick).
+    assert m.persist_runtime_status() is False
+    m.database_ready = False
+    try:
+        assert m.persist_runtime_status(force=True) is False
+    finally:
+        m.database_ready = True
+
+
+def test_scanner_heartbeat_only_on_success(m):
+    import asyncio
+    original_scan = m.scan_once
+    m.runtime_status["last_scan_at"] = 12345
+    try:
+        async def ok_scan():
+            return {"action": "SKIP", "reason": "autopilot OFF"}
+        m.scan_once = ok_scan
+        asyncio.run(m.scanner_loop(interval_seconds=0.01, max_iterations=1))
+        assert m.runtime_status["last_scan_at"] > 12345
+        assert m.runtime_status["scanner_running"] is False
+
+        m.runtime_status["last_scan_at"] = 12345
+        async def failing_scan():
+            raise RuntimeError("scan boom")
+        m.scan_once = failing_scan
+        asyncio.run(m.scanner_loop(interval_seconds=0.01, max_iterations=1))
+        # Failed scan must not falsely refresh the heartbeat.
+        assert m.runtime_status["last_scan_at"] == 12345
+        assert m.runtime_status["scanner_running"] is False
+    finally:
+        m.scan_once = original_scan
+
+
+def test_monitor_heartbeat_only_on_success(m):
+    import asyncio
+    original_refresh = m.refresh_positions
+    original_interval = m.MONITOR_INTERVAL_SECONDS
+    m.MONITOR_INTERVAL_SECONDS = 0.05
+    m.runtime_status["last_monitor_at"] = 12345
+    m.monitor_last_check = 12345
+    try:
+        async def failing_refresh():
+            raise RuntimeError("monitor boom")
+        m.refresh_positions = failing_refresh
+
+        async def run_briefly():
+            task = asyncio.create_task(m.paper_monitor_loop())
+            await asyncio.sleep(0.2)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        asyncio.run(run_briefly())
+        assert m.runtime_status["last_monitor_at"] == 12345
+        assert m.monitor_last_check == 12345
+        assert m.monitor_last_error == "monitor boom"
+        assert m.runtime_status["monitor_running"] is False
+
+        async def ok_refresh():
+            return None
+        m.refresh_positions = ok_refresh
+        asyncio.run(run_briefly())
+        assert m.runtime_status["last_monitor_at"] > 12345
+        assert m.monitor_last_error is None
+    finally:
+        m.refresh_positions = original_refresh
+        m.MONITOR_INTERVAL_SECONDS = original_interval
+
+
+def test_reconciliation_heartbeat_on_completed_check(m):
+    m.runtime_status["last_reconciliation_at"] = 12345
+    clean, _details = m.reconciliation_check()
+    assert isinstance(clean, bool)
+    assert m.runtime_status["last_reconciliation_at"] > 12345
+
+
+def test_heartbeat_concurrent_persist(m):
+    import threading
+    errors = []
+
+    def writer(n):
+        try:
+            for _ in range(5):
+                m.runtime_status["last_scan_at"] = int(time.time()) + n
+                assert m.persist_runtime_status(force=True) is True
+        except Exception as exc:  # surfaced below, not swallowed
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(n,)) for n in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert not any(t.is_alive() for t in threads)
+    assert errors == []
+    stored = m.get_setting(m.HEARTBEAT_SETTING_KEY)
+    assert isinstance(stored, dict)
+    assert stored["process_started_at"] == m.runtime_status["process_started_at"]
+
+
+def test_status_endpoint_exposes_runtime(m):
+    from fastapi.testclient import TestClient
+    c = TestClient(m.app, raise_server_exceptions=False)
+    body = c.get("/api/v1/system/status").json()
+    runtime = body["paper_monitor"]["runtime"]
+    for field in ("process_started_at", "restart_count", "last_scan_at",
+                  "last_reconciliation_at", "last_monitor_at",
+                  "scanner_running", "monitor_running",
+                  "scanner_stale", "monitor_stale",
+                  "heartbeat_stale_seconds"):
+        assert field in runtime, field
+    assert body["live_trading"] is False
+
+def test_scanner_monitor_cancellation_flags(m):
+    import asyncio
+    baseline_scan = m.runtime_status.get("last_scan_at")
+    baseline_recon = m.runtime_status.get("last_reconciliation_at")
+    async def run():
+        started = asyncio.Event()
+        async def probe():
+            m.runtime_status["scanner_running"] = True
+            m.runtime_status["monitor_running"] = True
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                m.runtime_status["scanner_running"] = False
+                m.runtime_status["monitor_running"] = False
+        t = asyncio.create_task(probe())
+        await started.wait()
+        t.cancel()
+        try:
+            await t
+            raise AssertionError("CancelledError swallowed")
+        except asyncio.CancelledError:
+            pass
+    asyncio.run(run())
+    assert m.runtime_status["scanner_running"] is False
+    assert m.runtime_status["monitor_running"] is False
+    assert m.runtime_status.get("last_scan_at") == baseline_scan
+    assert m.runtime_status.get("last_reconciliation_at") == baseline_recon
+
+def test_actual_scanner_loop_cancellation(m, monkeypatch):
+    import asyncio
+    baseline = m.runtime_status.get("last_scan_at")
+    entered = {}
+    async def blocking_scan():
+        entered["event"].set()
+        await asyncio.Event().wait()
+    monkeypatch.setattr(m, "scan_once", blocking_scan)
+    async def run():
+        entered["event"] = asyncio.Event()
+        t = asyncio.create_task(m.scanner_loop(interval_seconds=60))
+        await entered["event"].wait()
+        t.cancel()
+        try:
+            await t
+            raise AssertionError("CancelledError swallowed")
+        except asyncio.CancelledError:
+            pass
+        assert t.done()
+    asyncio.run(run())
+    assert m.runtime_status["scanner_running"] is False
+    assert m.runtime_status.get("last_scan_at") == baseline
+
+def test_actual_monitor_loop_cancellation(m, monkeypatch):
+    import asyncio
+    baseline = m.runtime_status.get("last_monitor_at")
+    entered = {}
+    async def blocking_refresh():
+        entered["event"].set()
+        await asyncio.Event().wait()
+    monkeypatch.setattr(m, "refresh_positions", blocking_refresh)
+    monkeypatch.setattr(m, "database_ready", True)
+    async def run():
+        entered["event"] = asyncio.Event()
+        t = asyncio.create_task(m.paper_monitor_loop())
+        await entered["event"].wait()
+        t.cancel()
+        try:
+            await t
+            raise AssertionError("CancelledError swallowed")
+        except asyncio.CancelledError:
+            pass
+        assert t.done()
+    asyncio.run(run())
+    assert m.runtime_status["monitor_running"] is False
+    assert m.runtime_status.get("last_monitor_at") == baseline
